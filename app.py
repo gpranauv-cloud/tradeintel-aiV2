@@ -24,6 +24,7 @@ def init():
         c.execute('CREATE TABLE IF NOT EXISTS watch(symbol TEXT PRIMARY KEY, exchange TEXT, enabled INTEGER, last_signal TEXT DEFAULT "", last_bar TEXT DEFAULT "")')
         c.execute('CREATE TABLE IF NOT EXISTS events(id INTEGER PRIMARY KEY, stamp TEXT DEFAULT CURRENT_TIMESTAMP, symbol TEXT, message TEXT)')
         c.execute('CREATE TABLE IF NOT EXISTS research(symbol TEXT PRIMARY KEY, stamp REAL, result TEXT)')
+        c.execute('CREATE TABLE IF NOT EXISTS scan_status(symbol TEXT PRIMARY KEY, stamp TEXT, state TEXT, detail TEXT)')
 def check_symbol(s):
     s=s.strip().upper()
     if not re.fullmatch(r'[A-Z0-9./_-]{1,24}',s): raise ValueError('Invalid symbol')
@@ -83,6 +84,13 @@ def timeframe_analysis(rows,yearly=False):
     if len(closed)>=60 and not yearly:
         a.update(analyze(rows)); a['indicator_trend']=a['trend']; a['trend']=pa['structure'] if pa['structure'] in ('Bullish','Bearish') and a['indicator_trend']==pa['structure'] else 'Mixed' if pa['structure']!='Insufficient swings' else a['indicator_trend']
     a.update(pa)
+    votes=[]
+    for name, value in [('Confirmed swing structure',pa['structure']),('EMA / MACD alignment',a['indicator_trend'])]:
+        if value in ('Bullish','Bearish','Mixed'): votes.append({'name':name,'direction':value})
+    if a['rsi'] is not None: votes.append({'name':'RSI momentum','direction':'Bullish' if a['rsi']>55 else 'Bearish' if a['rsi']<45 else 'Mixed'})
+    a['evidence']=votes
+    a['strength']={k:sum(v['direction']==k for v in votes) for k in ('Bullish','Bearish','Mixed')}
+    a['explanation']=('Confirmed swings and available indicators are assessed separately. '+('Higher swing highs and lows suggest buying strength. ' if pa['structure']=='Bullish' else 'Lower swing highs and lows suggest selling pressure. ' if pa['structure']=='Bearish' else 'Swing structure does not establish a clear direction. ')+('The latest completed candle exceeds the prior resistance. ' if p>a['resistance'] else 'The latest completed candle is below prior support. ' if p<a['support'] else 'Price is within the prior support and resistance range. ')+('Detected candle shapes require contextual confirmation.' if pa['patterns'] else 'No supported candle shape was detected.'))
     return a
 
 def analyze(rows):
@@ -148,7 +156,12 @@ def record(symbol,message):
         try:telegram(message)
         except Exception:logging.warning('Optional Telegram delivery failed')
 
+scan_lock=threading.Lock()
 def scan():
+    if not scan_lock.acquire(blocking=False): return
+    try: _scan()
+    finally: scan_lock.release()
+def _scan():
     with db() as c:items=c.execute('SELECT * FROM watch WHERE enabled=1 ORDER BY symbol').fetchall()
     for w in items:
         try:
@@ -157,10 +170,13 @@ def scan():
             except Exception as e:
                 logging.warning('Research unavailable for %s: %s',w['symbol'],type(e).__name__);news={'sentiment':'UNKNOWN','checked_at':'Unavailable'}
             signal=combined(a,news)
+            with db() as c:c.execute('INSERT OR REPLACE INTO scan_status VALUES(?,CURRENT_TIMESTAMP,?,?)',(w['symbol'],signal,'News: '+news.get('sentiment','UNKNOWN')+' | '+news.get('checked_at','Unavailable')))
             if not signal.startswith('WAIT') and signal!=w['last_signal']:
                 record(w['symbol'],f"{signal} | {w['symbol']} {w['exchange']}\nClosed daily bar {a['bar']} | Close {a['close']:.4g} | RSI {a['rsi']:.1f}\nNews: {news.get('sentiment','UNKNOWN')} | Checked: {news.get('checked_at','Unavailable')}\nSupport {a['support']:.4g} | Resistance {a['resistance']:.4g}\nIllustrative stop {a['illustrative_stop']:.4g} | Target {a['illustrative_target']:.4g}\nReview research and current price; no order placed.")
             with db() as c:c.execute('UPDATE watch SET last_signal=?,last_bar=? WHERE symbol=?',(signal,a['bar'],w['symbol']))
-        except Exception as e:logging.warning('Scan failed for %s: %s',w['symbol'],type(e).__name__)
+        except Exception as e:
+            logging.warning('Scan failed for %s: %s',w['symbol'],type(e).__name__)
+            with db() as c:c.execute('INSERT OR REPLACE INTO scan_status VALUES(?,CURRENT_TIMESTAMP,?,?)',(w['symbol'],'ERROR','Market data or scan unavailable'))
 stop_event=threading.Event()
 def worker():
     while not stop_event.is_set():
@@ -213,3 +229,13 @@ def monitor():
         c.execute('CREATE TABLE IF NOT EXISTS usage(day TEXT PRIMARY KEY,count INTEGER)')
         row=c.execute('SELECT count FROM usage WHERE day=?',(time.strftime('%Y-%m-%d',time.gmtime()),)).fetchone()
         return {'enabled':c.execute('SELECT count(*) FROM watch WHERE enabled=1').fetchone()[0],'used':row[0] if row else 0,'limit':int(os.getenv('NEWS_DAILY_LIMIT','12')),'scan_seconds':max(300,int(os.getenv('SCAN_SECONDS','900'))),'news_seconds':max(1800,int(os.getenv('NEWS_SECONDS','3600')))}
+
+@app.get('/api/scan-status')
+def scan_status():
+    with db() as c:return [dict(r) for r in c.execute('SELECT s.* FROM scan_status s JOIN watch w ON s.symbol=w.symbol WHERE w.enabled=1')]
+@app.get('/api/cached-news')
+def cached_news(symbol:str,exchange:str=''):
+    try:ident=check_symbol(symbol)+'@'+exchange
+    except ValueError as e:raise HTTPException(400,str(e))
+    with db() as c:r=c.execute('SELECT result FROM research WHERE symbol=?',(ident,)).fetchone()
+    return json.loads(r[0]) if r else None
