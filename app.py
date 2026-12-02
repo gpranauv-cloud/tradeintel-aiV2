@@ -398,8 +398,27 @@ def record(symbol,message):
     except Exception:logging.warning('Optional push unavailable')
 @app.get('/sw.js')
 def service_worker():
-    return Response("""self.addEventListener('push',e=>{let d={title:'TradeIntel AI',body:'New alert'};try{d=e.data.json()}catch(_){} e.waitUntil(self.registration.showNotification(d.title,{body:d.body,tag:'tradeintel-'+Date.now()}))});self.addEventListener('notificationclick',e=>{e.notification.close();e.waitUntil(clients.openWindow('/'))});""",media_type='application/javascript',headers={'Cache-Control':'no-cache'})
+    return Response("""self.addEventListener('install',e=>e.waitUntil(self.skipWaiting()));self.addEventListener('activate',e=>e.waitUntil(clients.claim()));self.addEventListener('fetch',e=>{if(e.request.method==='GET'&&e.request.mode==='navigate')e.respondWith(fetch(e.request).catch(()=>new Response('<h1>TradeIntel is offline</h1><p>Reconnect to access market data.</p>',{headers:{'Content-Type':'text/html'}})))});self.addEventListener('push',e=>{let d={title:'TradeIntel AI',body:'New alert'};try{d=e.data.json()}catch(_){} e.waitUntil(self.registration.showNotification(d.title,{body:d.body,icon:'/app-icon/192.png',tag:'tradeintel-'+Date.now()}))});self.addEventListener('notificationclick',e=>{e.notification.close();e.waitUntil(clients.openWindow('/'))});""",media_type='application/javascript',headers={'Cache-Control':'no-cache'})
 @app.get('/manifest.json')
-def manifest():return {'name':'TradeIntel AI','short_name':'TradeIntel','start_url':'/','display':'standalone','background_color':'#0b1322','theme_color':'#302054','icons':[{'src':'/icon.svg','sizes':'any','type':'image/svg+xml'}]}
+def manifest():return {'name':'TradeIntel AI','short_name':'TradeIntel','start_url':'/','display':'standalone','background_color':'#0b1322','theme_color':'#302054','id':'/','scope':'/','description':'Personal market research terminal','icons':[{'src':f'/app-icon/{n}.png','sizes':f'{n}x{n}','type':'image/png','purpose':'any maskable'} for n in (192,512)]}
 @app.get('/icon.svg')
 def icon():return Response('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 192 192"><rect width="192" height="192" rx="40" fill="#302054"/><path d="M30 140L75 90L105 110L160 42" fill="none" stroke="#68e5b3" stroke-width="15"/></svg>',media_type='image/svg+xml')
+
+# V6 installable app shell; keep financial data network-only.
+@app.get('/app-icon/{size}.png')
+def app_icon(size:int):
+    if size not in (192,512):raise HTTPException(404)
+    import struct,zlib
+    def chunk(t,d):return struct.pack('>I',len(d))+t+d+struct.pack('>I',zlib.crc32(t+d)&0xffffffff)
+    raw=bytearray()
+    for y in range(size):
+        raw.append(0)
+        for x in range(size):
+            u,v=x/size,y/size
+            col=(31+int(24*(1-v)),25+int(38*u),65+int(28*u))
+            for cx,top,bot in ((.32,.53,.75),(.50,.39,.75),(.68,.23,.75)):
+                if abs(u-cx)<.052 and top<v<bot:col=(90,232,179)
+                elif abs(u-cx)<.008 and top-.055<v<bot+.045:col=(168,239,219)
+            raw.extend(col)
+    png=b'\x89PNG\r\n\x1a\n'+chunk(b'IHDR',struct.pack('>IIBBBBB',size,size,8,2,0,0,0))+chunk(b'IDAT',zlib.compress(raw))+chunk(b'IEND',b'')
+    return Response(png,media_type='image/png',headers={'Cache-Control':'public, max-age=86400'})
