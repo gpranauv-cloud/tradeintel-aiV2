@@ -41,6 +41,50 @@ def fetch(s,exchange='',interval='1day'):
         rows.append({'time':v['datetime'],**{k:float(v[k]) for k in ['open','high','low','close']},'volume':float(v.get('volume') or 0)})
     return rows,j.get('meta',{})
 
+def price_action(rows):
+    if len(rows)<2: raise ValueError('Not enough completed candles')
+    f=pd.DataFrame(rows); highs=[]; lows=[]
+    for i in range(2,len(f)-2):
+        if f.high.iloc[i]>max(f.high.iloc[i-2:i]) and f.high.iloc[i]>max(f.high.iloc[i+1:i+3]): highs.append(float(f.high.iloc[i]))
+        if f.low.iloc[i]<min(f.low.iloc[i-2:i]) and f.low.iloc[i]<min(f.low.iloc[i+1:i+3]): lows.append(float(f.low.iloc[i]))
+    structure='Insufficient swings'
+    if len(highs)>=2 and len(lows)>=2:
+        structure='Bullish' if highs[-1]>highs[-2] and lows[-1]>lows[-2] else 'Bearish' if highs[-1]<highs[-2] and lows[-1]<lows[-2] else 'Mixed'
+    x,y=rows[-2:]; o,c,h,l=[y[k] for k in ('open','close','high','low')]; span=h-l; body=abs(c-o); upper=h-max(o,c); lower=min(o,c)-l; patterns=[]
+    if span>0:
+        if body<=span*.1: patterns.append('Doji')
+        if lower>=2*max(body,span*.03) and upper<=span*.25: patterns.append('Hammer / bullish pin shape')
+        if upper>=2*max(body,span*.03) and lower<=span*.25: patterns.append('Shooting star / bearish pin shape')
+    if x['close']<x['open'] and c>o and o<=x['close'] and c>=x['open']: patterns.append('Bullish engulfing')
+    if x['close']>x['open'] and c<o and o>=x['close'] and c<=x['open']: patterns.append('Bearish engulfing')
+    if h<x['high'] and l>x['low']: patterns.append('Inside bar')
+    if len(rows)>=3:
+        z=rows[-3]
+        if x['high']<z['high'] and x['low']>z['low']:
+            if l<z['low'] and c>z['low'] and c<z['high']: patterns.append('Bullish inside-bar false breakout candidate')
+            if h>z['high'] and c<z['high'] and c>z['low']: patterns.append('Bearish inside-bar false breakout candidate')
+    return {'structure':structure,'patterns':patterns,'swing_high':highs[-1] if highs else None,'swing_low':lows[-1] if lows else None}
+
+def yearly_rows(monthly):
+    groups={}
+    for r in monthly:
+        groups.setdefault(r['time'][:4],[]).append(r)
+    out=[]
+    for year,g in sorted(groups.items()):
+        if len({r['time'][:7] for r in g})!=12: continue
+        if year>=time.strftime('%Y',time.gmtime()): continue
+        out.append(dict(time=year,open=g[0]['open'],close=g[-1]['close'],high=max(r['high'] for r in g),low=min(r['low'] for r in g),volume=sum(r['volume'] for r in g)))
+    return out
+
+def timeframe_analysis(rows,yearly=False):
+    closed=rows if yearly else rows[:-1]
+    if len(closed)<2: raise ValueError('Insufficient completed candles')
+    pa=price_action(closed); p=closed[-1]['close']; prev=closed[-21:-1]; a={'close':p,'bar':closed[-1]['time'],'trend':pa['structure'],'signal':'WAIT','support':min(r['low'] for r in prev),'resistance':max(r['high'] for r in prev),'illustrative_stop':None,'illustrative_target':None,'history':len(closed),'indicator_trend':'Unavailable','ema20':None,'ema50':None,'rsi':None,'macd':None,'relative_volume':None,'atr':None}
+    if len(closed)>=60 and not yearly:
+        a.update(analyze(rows)); a['indicator_trend']=a['trend']; a['trend']=pa['structure'] if pa['structure'] in ('Bullish','Bearish') and a['indicator_trend']==pa['structure'] else 'Mixed' if pa['structure']!='Insufficient swings' else a['indicator_trend']
+    a.update(pa)
+    return a
+
 def analyze(rows):
     # Exclude latest bar conservatively: it may still be forming.
     if len(rows)<61:raise ValueError('Need at least 61 candles')
@@ -134,8 +178,8 @@ def home():return (ROOT/'index.html').read_text()
 @app.post('/api/analyze')
 def api_analyze(q:Query):
     try:
-        if q.interval not in ('1day','1h','1week'):raise ValueError('Unsupported timeframe')
-        rows,meta=fetch(check_symbol(q.symbol),q.exchange,q.interval); return {'rows':rows,'meta':meta,'analysis':analyze(rows)}
+        if q.interval not in ('1day','1h','1week','1month','1year'):raise ValueError('Unsupported timeframe')
+        rows,meta=fetch(check_symbol(q.symbol),q.exchange,'1month' if q.interval=='1year' else q.interval); rows=yearly_rows(rows) if q.interval=='1year' else rows; return {'rows':rows,'meta':meta,'analysis':timeframe_analysis(rows,q.interval=='1year')}
     except Exception as e:raise HTTPException(400,str(e) if isinstance(e,ValueError) else 'Market data request failed')
 @app.post('/api/research')
 def api_research(q:Query):
