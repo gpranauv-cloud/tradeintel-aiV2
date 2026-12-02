@@ -4,6 +4,7 @@ from pathlib import Path
 import requests
 import pandas as pd
 from fastapi import FastAPI, HTTPException, Depends
+from fastapi.security import HTTPBasic, HTTPBasicCredentials
 from fastapi.responses import HTMLResponse
 from pydantic import BaseModel, Field
 from dotenv import load_dotenv
@@ -11,25 +12,11 @@ load_dotenv()
 ROOT=Path(__file__).parent
 DB=os.getenv('DB_PATH',str(ROOT/'tradeintel.db'))
 logging.basicConfig(level=logging.INFO)
-# V6.1: opaque server-side sessions, no browser Basic Auth prompt.
-import hashlib
-from fastapi import Request
-from fastapi.responses import RedirectResponse, JSONResponse, Response
-from urllib.parse import parse_qs
-COOKIE = 'tradeintel_session'
-PUBLIC = {'/login','/sw.js','/manifest.json','/icon.svg','/app-icon/192.png','/app-icon/512.png'}
-LOGIN_HTML = """<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>TradeIntel AI · Sign in</title><link rel="manifest" href="/manifest.json"><link rel="apple-touch-icon" href="/app-icon/192.png"><style> *{box-sizing:border-box}body{margin:0;min-height:100dvh;display:grid;place-items:center;background:radial-gradient(ellipse at top left,#392b65,transparent 70%),#0c1423;color:#eaf0ff;font:16px system-ui;padding:24px}main{width:min(100%,420px);padding:30px;border:1px solid #485578;border-radius:24px;background:#172237;box-shadow:0 20px 80px #0005}img{width:68px;border-radius:18px}h1{letter-spacing:-1px;margin:12px 0}h1 span{color:#73e5b6}p{color:#aebbd0;line-height:1.5}label{display:block;margin:16px 0 6px}input:not([type=checkbox]){width:100%;padding:14px;border:1px solid #536180;background:#101a2a;color:white;border-radius:10px;font:inherit}button{width:100%;padding:15px;border:0;border-radius:10px;background:#7760d5;color:white;font:600 16px system-ui;margin-top:20px}small{color:#aebbd0}.error{color:#ff9ab0}</style></head><body><main><img src="/app-icon/192.png" alt=""><h1>TradeIntel <span>AI</span></h1><small>MOBILE EDITION / V6.1</small><h2>Welcome back</h2><p>Sign in to your private trading dashboard.</p>ERROR_PLACEHOLDER<form method="post" action="/login"><label for="user">Username</label><input id="user" name="username" value="trader" autocomplete="username" required><label for="pass">Password</label><input id="pass" name="password" type="password" autocomplete="current-password" required><label><input type="checkbox" name="remember" value="yes" checked> Keep me signed in</label><button type="submit">Sign in</button></form><p><small>Private access · HTTPS session</small></p></main></body></html>"""
-def password_tag():
-    return hashlib.sha256(('tradeintel-password:'+os.getenv('APP_PASSWORD','')).encode()).hexdigest()
-def token_hash(token):return hashlib.sha256(token.encode()).hexdigest()
-def valid_session(request):
-    token=request.cookies.get(COOKIE,'')
-    if not os.getenv('APP_PASSWORD') or not token or len(token)>128:return False
-    with db() as c:
-        row=c.execute('SELECT expires, password_tag FROM sessions WHERE token_hash=?',(token_hash(token),)).fetchone()
-    return bool(row and row['expires']>time.time() and secrets.compare_digest(row['password_tag'],password_tag()))
-def login_page(error='',status=200):
-    return HTMLResponse(LOGIN_HTML.replace('ERROR_PLACEHOLDER', '<p class="error" role="alert">'+error+'</p>' if error else ''),status_code=status,headers={'Cache-Control':'no-store'})
+security=HTTPBasic()
+def auth(c: HTTPBasicCredentials=Depends(security)):
+    password=os.getenv('APP_PASSWORD','')
+    if not password or not secrets.compare_digest(c.password.encode(),password.encode()) or c.username!='trader':
+        raise HTTPException(401,'Invalid credentials or APP_PASSWORD not configured',headers={'WWW-Authenticate':'Basic'})
 def db():
     c=sqlite3.connect(DB,timeout=10); c.row_factory=sqlite3.Row; return c
 def init():
@@ -37,7 +24,6 @@ def init():
         c.execute('CREATE TABLE IF NOT EXISTS watch(symbol TEXT PRIMARY KEY, exchange TEXT, enabled INTEGER, last_signal TEXT DEFAULT "", last_bar TEXT DEFAULT "")')
         c.execute('CREATE TABLE IF NOT EXISTS events(id INTEGER PRIMARY KEY, stamp TEXT DEFAULT CURRENT_TIMESTAMP, symbol TEXT, message TEXT)')
         c.execute('CREATE TABLE IF NOT EXISTS research(symbol TEXT PRIMARY KEY, stamp REAL, result TEXT)')
-        c.execute('CREATE TABLE IF NOT EXISTS scan_status(symbol TEXT PRIMARY KEY, stamp TEXT, state TEXT, detail TEXT)')
 def check_symbol(s):
     s=s.strip().upper()
     if not re.fullmatch(r'[A-Z0-9./_-]{1,24}',s): raise ValueError('Invalid symbol')
@@ -97,13 +83,6 @@ def timeframe_analysis(rows,yearly=False):
     if len(closed)>=60 and not yearly:
         a.update(analyze(rows)); a['indicator_trend']=a['trend']; a['trend']=pa['structure'] if pa['structure'] in ('Bullish','Bearish') and a['indicator_trend']==pa['structure'] else 'Mixed' if pa['structure']!='Insufficient swings' else a['indicator_trend']
     a.update(pa)
-    votes=[]
-    for name, value in [('Confirmed swing structure',pa['structure']),('EMA / MACD alignment',a['indicator_trend'])]:
-        if value in ('Bullish','Bearish','Mixed'): votes.append({'name':name,'direction':value})
-    if a['rsi'] is not None: votes.append({'name':'RSI momentum','direction':'Bullish' if a['rsi']>55 else 'Bearish' if a['rsi']<45 else 'Mixed'})
-    a['evidence']=votes
-    a['strength']={k:sum(v['direction']==k for v in votes) for k in ('Bullish','Bearish','Mixed')}
-    a['explanation']=('Confirmed swings and available indicators are assessed separately. '+('Higher swing highs and lows suggest buying strength. ' if pa['structure']=='Bullish' else 'Lower swing highs and lows suggest selling pressure. ' if pa['structure']=='Bearish' else 'Swing structure does not establish a clear direction. ')+('The latest completed candle exceeds the prior resistance. ' if p>a['resistance'] else 'The latest completed candle is below prior support. ' if p<a['support'] else 'Price is within the prior support and resistance range. ')+('Detected candle shapes require contextual confirmation.' if pa['patterns'] else 'No supported candle shape was detected.'))
     return a
 
 def analyze(rows):
@@ -169,12 +148,7 @@ def record(symbol,message):
         try:telegram(message)
         except Exception:logging.warning('Optional Telegram delivery failed')
 
-scan_lock=threading.Lock()
 def scan():
-    if not scan_lock.acquire(blocking=False): return
-    try: _scan()
-    finally: scan_lock.release()
-def _scan():
     with db() as c:items=c.execute('SELECT * FROM watch WHERE enabled=1 ORDER BY symbol').fetchall()
     for w in items:
         try:
@@ -183,13 +157,10 @@ def _scan():
             except Exception as e:
                 logging.warning('Research unavailable for %s: %s',w['symbol'],type(e).__name__);news={'sentiment':'UNKNOWN','checked_at':'Unavailable'}
             signal=combined(a,news)
-            with db() as c:c.execute('INSERT OR REPLACE INTO scan_status VALUES(?,CURRENT_TIMESTAMP,?,?)',(w['symbol'],signal,'News: '+news.get('sentiment','UNKNOWN')+' | '+news.get('checked_at','Unavailable')))
             if not signal.startswith('WAIT') and signal!=w['last_signal']:
                 record(w['symbol'],f"{signal} | {w['symbol']} {w['exchange']}\nClosed daily bar {a['bar']} | Close {a['close']:.4g} | RSI {a['rsi']:.1f}\nNews: {news.get('sentiment','UNKNOWN')} | Checked: {news.get('checked_at','Unavailable')}\nSupport {a['support']:.4g} | Resistance {a['resistance']:.4g}\nIllustrative stop {a['illustrative_stop']:.4g} | Target {a['illustrative_target']:.4g}\nReview research and current price; no order placed.")
             with db() as c:c.execute('UPDATE watch SET last_signal=?,last_bar=? WHERE symbol=?',(signal,a['bar'],w['symbol']))
-        except Exception as e:
-            logging.warning('Scan failed for %s: %s',w['symbol'],type(e).__name__)
-            with db() as c:c.execute('INSERT OR REPLACE INTO scan_status VALUES(?,CURRENT_TIMESTAMP,?,?)',(w['symbol'],'ERROR','Market data or scan unavailable'))
+        except Exception as e:logging.warning('Scan failed for %s: %s',w['symbol'],type(e).__name__)
 stop_event=threading.Event()
 def worker():
     while not stop_event.is_set():
@@ -197,53 +168,7 @@ def worker():
 @asynccontextmanager
 async def lifespan(app):
     init(); stop_event.clear(); t=threading.Thread(target=worker,daemon=True); t.start(); yield; stop_event.set()
-app=FastAPI(lifespan=lifespan,docs_url=None,redoc_url=None,openapi_url=None)
-@app.middleware('http')
-async def session_guard(request:Request,call_next):
-    path=request.url.path
-    if request.method not in ('GET','HEAD','OPTIONS'):
-        # Reject cross-origin browser writes; forms and fetch from our own app remain valid.
-        origin=request.headers.get('origin')
-        host=request.headers.get('host','')
-        if request.headers.get('sec-fetch-site')=='cross-site' or (origin and origin not in ('https://'+host,'http://'+host)):
-            return JSONResponse({'detail':'Cross-origin request rejected'},status_code=403)
-    if path not in PUBLIC and not valid_session(request):
-        if path.startswith('/api/'):
-            return JSONResponse({'detail':'Session expired. Open the login page.'},status_code=401,headers={'Cache-Control':'no-store'})
-        return RedirectResponse('/login',status_code=303,headers={'Cache-Control':'no-store'})
-    response=await call_next(request)
-    if path not in PUBLIC or path=='/login':response.headers['Cache-Control']='no-store'
-    return response
-@app.get('/login')
-def login_get(request:Request):
-    if valid_session(request):return RedirectResponse('/',status_code=303)
-    return login_page()
-@app.post('/login')
-async def login_post(request:Request):
-    raw=await request.body()
-    if len(raw)>8192:return login_page('Invalid login request.',400)
-    try:fields=parse_qs(raw.decode(),max_num_fields=8)
-    except (ValueError,UnicodeError):return login_page('Invalid login request.',400)
-    user=fields.get('username',[''])[0];password=fields.get('password',[''])[0]
-    expected=os.getenv('APP_PASSWORD','')
-    # Global single-user rate limit, persisted across restarts.
-    with db() as c:
-        now=time.time();c.execute('DELETE FROM login_attempts WHERE stamp<?',(now-300,))
-        if c.execute('SELECT COUNT(*) FROM login_attempts').fetchone()[0]>=10:return login_page('Too many attempts. Try again in five minutes.',429)
-        if not expected or user!='trader' or not secrets.compare_digest(password.encode(),expected.encode()):
-            c.execute('INSERT INTO login_attempts VALUES(?)',(now,));return login_page('Incorrect username or password.',401)
-        c.execute('DELETE FROM login_attempts');c.execute('DELETE FROM sessions WHERE expires<?',(now,))
-        old=request.cookies.get(COOKIE,'');c.execute('DELETE FROM sessions WHERE token_hash=?',(token_hash(old),))
-        token=secrets.token_urlsafe(32);remember=fields.get('remember',[''])[0]=='yes';duration=30*86400 if remember else 12*3600
-        c.execute('INSERT INTO sessions VALUES(?,?,?)',(token_hash(token),now+duration,password_tag()))
-    response=RedirectResponse('/',status_code=303)
-    response.set_cookie(COOKIE,token,max_age=duration if remember else None,httponly=True,secure=True,samesite='lax',path='/')
-    return response
-@app.post('/logout')
-def logout(request:Request):
-    with db() as c:c.execute('DELETE FROM sessions WHERE token_hash=?',(token_hash(request.cookies.get(COOKIE,'')),))
-    response=RedirectResponse('/login',status_code=303);response.delete_cookie(COOKIE,path='/',secure=True,httponly=True,samesite='lax');return response
-
+app=FastAPI(lifespan=lifespan,dependencies=[Depends(auth)])
 class Watch(BaseModel):
     symbol:str; exchange:str=''; enabled:bool=False
 class Query(BaseModel):
@@ -288,199 +213,3 @@ def monitor():
         c.execute('CREATE TABLE IF NOT EXISTS usage(day TEXT PRIMARY KEY,count INTEGER)')
         row=c.execute('SELECT count FROM usage WHERE day=?',(time.strftime('%Y-%m-%d',time.gmtime()),)).fetchone()
         return {'enabled':c.execute('SELECT count(*) FROM watch WHERE enabled=1').fetchone()[0],'used':row[0] if row else 0,'limit':int(os.getenv('NEWS_DAILY_LIMIT','12')),'scan_seconds':max(300,int(os.getenv('SCAN_SECONDS','900'))),'news_seconds':max(1800,int(os.getenv('NEWS_SECONDS','3600')))}
-
-@app.get('/api/scan-status')
-def scan_status():
-    with db() as c:return [dict(r) for r in c.execute('SELECT s.* FROM scan_status s JOIN watch w ON s.symbol=w.symbol WHERE w.enabled=1')]
-@app.get('/api/cached-news')
-def cached_news(symbol:str,exchange:str=''):
-    try:ident=check_symbol(symbol)+'@'+exchange
-    except ValueError as e:raise HTTPException(400,str(e))
-    with db() as c:r=c.execute('SELECT result FROM research WHERE symbol=?',(ident,)).fetchone()
-    return json.loads(r[0]) if r else None
-
-# V5 additions. Single-user, long-only research tools.
-from fastapi.responses import Response
-from urllib.parse import urlparse
-from concurrent.futures import ThreadPoolExecutor
-from cryptography.hazmat.primitives.asymmetric import ec
-from cryptography.hazmat.primitives import serialization
-import base64
-
-def init_v5():
-    with db() as c:
-        c.execute('CREATE TABLE IF NOT EXISTS holdings(id INTEGER PRIMARY KEY, symbol TEXT, exchange TEXT, quantity REAL, cost REAL, currency TEXT)')
-        c.execute('CREATE TABLE IF NOT EXISTS discovery(symbol TEXT, exchange TEXT, stamp TEXT, result TEXT, PRIMARY KEY(symbol,exchange))')
-        c.execute('CREATE TABLE IF NOT EXISTS push_sub(endpoint TEXT PRIMARY KEY, data TEXT)')
-        c.execute('CREATE TABLE IF NOT EXISTS config(key TEXT PRIMARY KEY,value TEXT)')
-        if not c.execute("SELECT 1 FROM config WHERE key='vapid'").fetchone():
-            key=ec.generate_private_key(ec.SECP256R1())
-            pem=key.private_bytes(serialization.Encoding.PEM,serialization.PrivateFormat.PKCS8,serialization.NoEncryption()).decode()
-            c.execute("INSERT INTO config VALUES('vapid',?)",(pem,))
-
-old_init=init
-def init():
-    old_init(); init_v5()
-    with db() as c:
-        c.execute('CREATE TABLE IF NOT EXISTS sessions(token_hash TEXT PRIMARY KEY, expires REAL NOT NULL, password_tag TEXT NOT NULL)')
-        c.execute('CREATE TABLE IF NOT EXISTS login_attempts(stamp REAL NOT NULL)')
-
-quote_cache={}; quote_lock=threading.Lock()
-def quote(s,exchange=''):
-    s=check_symbol(s); ident=(s,exchange)
-    with quote_lock:
-        old=quote_cache.get(ident)
-        if old and time.time()-old[0]<60:return old[1]
-    key=os.getenv('TWELVE_DATA_API_KEY')
-    if not key:raise ValueError('Market data API key missing')
-    p={'symbol':s,'apikey':key}
-    if exchange:p['exchange']=exchange
-    r=requests.get('https://api.twelvedata.com/quote',params=p,timeout=20);r.raise_for_status();j=r.json()
-    if 'close' not in j:raise ValueError('Quote unavailable on your data plan')
-    def num(k):
-        try:
-            v=float(j[k]);return v if math.isfinite(v) else None
-        except (KeyError,ValueError,TypeError):return None
-    result={k:j.get(k) for k in ('name','symbol','exchange','currency','datetime','timestamp','is_market_open')}
-    result.update(price=num('close'),change=num('change'),percent_change=num('percent_change'),received_at=time.strftime('%Y-%m-%d %H:%M:%S UTC',time.gmtime()))
-    with quote_lock:quote_cache[ident]=(time.time(),result)
-    return result
-
-@app.post('/api/quote')
-def api_quote(q:Query):
-    try:return quote(q.symbol,q.exchange)
-    except Exception:raise HTTPException(400,'Quote unavailable; verify ticker and market data entitlement')
-
-class Holding(BaseModel):
-    symbol:str; exchange:str=''; quantity:float=Field(gt=0,le=1e9); cost:float=Field(gt=0,le=1e12); currency:str=Field(min_length=3,max_length=3)
-@app.post('/api/portfolio')
-def add_holding(h:Holding):
-    try:s=check_symbol(h.symbol)
-    except ValueError as e:raise HTTPException(400,str(e))
-    with db() as c:c.execute('INSERT INTO holdings(symbol,exchange,quantity,cost,currency) VALUES(?,?,?,?,?)',(s,h.exchange,h.quantity,h.cost,h.currency.upper()))
-    return {'ok':True}
-@app.get('/api/portfolio')
-def holdings():
-    with db() as c:return [dict(r) for r in c.execute('SELECT * FROM holdings ORDER BY id DESC')]
-@app.delete('/api/portfolio/{id}')
-def remove_holding(id:int):
-    with db() as c:c.execute('DELETE FROM holdings WHERE id=?',(id,))
-    return {'ok':True}
-
-UNIVERSE=[('AAPL','NASDAQ'),('NVDA','NASDAQ'),('AMD','NASDAQ'),('TSLA','NASDAQ'),('MSFT','NASDAQ'),('AMZN','NASDAQ'),('META','NASDAQ'),('GOOGL','NASDAQ'),('PLTR','NASDAQ'),('SOFI','NASDAQ'),('LAES','NASDAQ'),('INTC','NASDAQ'),('IDEA','NSE'),('RELIANCE','NSE'),('TCS','NSE'),('INFY','NSE'),('SBIN','NSE'),('BTC/USD',''),('ETH/USD','')]
-discovery_lock=threading.Lock()
-def discover_one():
-    if not discovery_lock.acquire(False):return
-    try:
-        with db() as c:
-            prior={(r[0],r[1]):r[2] for r in c.execute('SELECT symbol,exchange,stamp FROM discovery')}
-        s,e=min(UNIVERSE,key=lambda x:prior.get(x,''))
-        if prior.get((s,e),'')>time.strftime('%Y-%m-%d %H:%M:%S',time.gmtime(time.time()-86400)):return
-        try:
-            rows,m=fetch(s,e); a=analyze(rows); result={k:a[k] for k in ('signal','trend','close','bar','rsi','relative_volume','resistance','support')};result['currency']=m.get('currency');result['name']=m.get('symbol',s)
-        except Exception:result={'signal':'UNAVAILABLE','trend':'Unknown'}
-        with db() as c:c.execute('INSERT OR REPLACE INTO discovery VALUES(?,?,CURRENT_TIMESTAMP,?)',(s,e,json.dumps(result)))
-        if result['signal']=='BUY WATCH':record(s,f'DISCOVERY WATCH | {s} {e}\nTechnical breakout candidate, closed bar {result["bar"]}. News not yet verified. No order placed.')
-    finally:discovery_lock.release()
-@app.get('/api/discovery')
-def discovery():
-    with db() as c:
-        enabled=c.execute("SELECT value FROM config WHERE key='discovery'").fetchone()
-        rows=[{'symbol':r['symbol'],'exchange':r['exchange'],'stamp':r['stamp'],**json.loads(r['result'])} for r in c.execute('SELECT * FROM discovery ORDER BY stamp DESC')]
-    return {'enabled':bool(enabled and enabled[0]=='1'),'universe':len(UNIVERSE),'rows':rows}
-class DiscoverySetting(BaseModel):enabled:bool
-@app.post('/api/discovery')
-def discovery_setting(q:DiscoverySetting):
-    with db() as c:c.execute("INSERT OR REPLACE INTO config VALUES('discovery',?)",('1' if q.enabled else '0',))
-    return {'ok':True}
-old_scan=_scan
-def _scan():
-    old_scan()
-    with db() as c:r=c.execute("SELECT value FROM config WHERE key='discovery'").fetchone()
-    if r and r[0]=='1':discover_one()
-
-class Backtest(Query):
-    capital:float=Field(default=200,gt=0,le=1e9)
-    fee_bps:float=Field(default=10,ge=0,le=500)
-def simulate(rows,capital=200,fee_bps=10):
-    # Historical close signals, next open fills, long only, all-in fractional units.
-    rows=rows[:-1]; cash=capital; qty=0; pending=None; trades=[]; curve=[]; peak=capital; dd=0; entry=None; cost=0; fee=fee_bps/10000
-    if len(rows)<63:raise ValueError('At least 63 completed candles required')
-    for i in range(60,len(rows)):
-        r=rows[i]; p=r['open']
-        if p<=0:raise ValueError('Invalid historical price')
-        if pending=='BUY WATCH' and not qty:
-            cost=cash;qty=cash/(p*(1+fee));cash=0;entry=r['time']
-        elif pending=='EXIT WATCH' and qty:
-            cash=qty*p*(1-fee);trades.append({'entry':entry,'exit':r['time'],'pnl':cash-cost});qty=0
-        equity=cash+qty*r['close']*(1-fee);peak=max(peak,equity);dd=max(dd,1-equity/peak);curve.append({'date':r['time'],'equity':round(equity,4)})
-        pending=analyze(rows[:i+1]+[r])['signal']
-    end=curve[-1]['equity'];return {'ending':end,'return_pct':100*(end/capital-1),'drawdown_pct':100*dd,'trades':trades,'win_rate':100*sum(t['pnl']>0 for t in trades)/len(trades) if trades else None,'curve':curve,'open_position':bool(qty),'benchmark_pct':100*(rows[-1]['close']/rows[60]['open']-1),'start':rows[60]['time'],'end':rows[-1]['time']}
-@app.post('/api/backtest')
-def backtest(q:Backtest):
-    try:rows,_=fetch(check_symbol(q.symbol),q.exchange);return simulate(rows,q.capital,q.fee_bps)
-    except Exception:raise HTTPException(400,'Backtest unavailable: verify historical data and ticker')
-
-def vapid_key():
-    with db() as c:return c.execute("SELECT value FROM config WHERE key='vapid'").fetchone()[0]
-@app.get('/api/push-key')
-def push_key():
-    k=serialization.load_pem_private_key(vapid_key().encode(),password=None)
-    return {'key':base64.urlsafe_b64encode(k.public_key().public_bytes(serialization.Encoding.X962,serialization.PublicFormat.UncompressedPoint)).decode().rstrip('=')}
-class Subscription(BaseModel):
-    endpoint:str; keys:dict[str,str]
-@app.post('/api/push-subscribe')
-def subscribe(q:Subscription):
-    u=urlparse(q.endpoint)
-    allowed=('fcm.googleapis.com','updates.push.services.mozilla.com','web.push.apple.com','notify.windows.com')
-    if u.scheme!='https' or u.username or u.password or u.port not in (None,443) or not any(u.hostname==a or (u.hostname or '').endswith('.'+a) for a in allowed):raise HTTPException(400,'Unsupported browser push endpoint')
-    if not all(q.keys.get(k) for k in ('p256dh','auth')):raise HTTPException(400,'Missing push keys')
-    with db() as c:c.execute('INSERT OR REPLACE INTO push_sub VALUES(?,?)',(q.endpoint,json.dumps({'endpoint':q.endpoint,'keys':q.keys})))
-    return {'ok':True}
-@app.post('/api/push-unsubscribe')
-def unsubscribe(q:Subscription):
-    with db() as c:c.execute('DELETE FROM push_sub WHERE endpoint=?',(q.endpoint,))
-    return {'ok':True}
-def send_push(message):
-    from pywebpush import webpush,WebPushException
-    with db() as c:subs=c.execute('SELECT * FROM push_sub').fetchall()
-    if not subs:return
-    k=serialization.load_pem_private_key(vapid_key().encode(),password=None)
-    private=base64.urlsafe_b64encode(k.private_numbers().private_value.to_bytes(32,'big')).decode().rstrip('=')
-    for s in subs:
-        try:webpush(subscription_info=json.loads(s['data']),data=json.dumps({'title':'TradeIntel AI','body':message[:500]}),vapid_private_key=private,vapid_claims={'sub':os.getenv('VAPID_SUBJECT') or ('https://'+os.getenv('RAILWAY_PUBLIC_DOMAIN','localhost'))},timeout=15)
-        except WebPushException as e:
-            if e.response is not None and e.response.status_code in (404,410):
-                with db() as c:c.execute('DELETE FROM push_sub WHERE endpoint=?',(s['endpoint'],))
-            logging.warning('Push delivery failed')
-old_record=record
-def record(symbol,message):
-    old_record(symbol,message)
-    try:send_push(message)
-    except Exception:logging.warning('Optional push unavailable')
-@app.get('/sw.js')
-def service_worker():
-    return Response("""self.addEventListener('install',e=>e.waitUntil(self.skipWaiting()));self.addEventListener('activate',e=>e.waitUntil(clients.claim()));self.addEventListener('fetch',e=>{if(e.request.method==='GET'&&e.request.mode==='navigate')e.respondWith(fetch(e.request).catch(()=>new Response('<h1>TradeIntel is offline</h1><p>Reconnect to access market data.</p>',{headers:{'Content-Type':'text/html'}})))});self.addEventListener('push',e=>{let d={title:'TradeIntel AI',body:'New alert'};try{d=e.data.json()}catch(_){} e.waitUntil(self.registration.showNotification(d.title,{body:d.body,icon:'/app-icon/192.png',tag:'tradeintel-'+Date.now()}))});self.addEventListener('notificationclick',e=>{e.notification.close();e.waitUntil(clients.openWindow('/'))});""",media_type='application/javascript',headers={'Cache-Control':'no-cache'})
-@app.get('/manifest.json')
-def manifest():return {'name':'TradeIntel AI','short_name':'TradeIntel','start_url':'/','display':'standalone','background_color':'#0b1322','theme_color':'#302054','id':'/','scope':'/','description':'Personal market research terminal','icons':[{'src':f'/app-icon/{n}.png','sizes':f'{n}x{n}','type':'image/png','purpose':'any maskable'} for n in (192,512)]}
-@app.get('/icon.svg')
-def icon():return Response('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 192 192"><rect width="192" height="192" rx="40" fill="#302054"/><path d="M30 140L75 90L105 110L160 42" fill="none" stroke="#68e5b3" stroke-width="15"/></svg>',media_type='image/svg+xml')
-
-# V6 installable app shell; keep financial data network-only.
-@app.get('/app-icon/{size}.png')
-def app_icon(size:int):
-    if size not in (192,512):raise HTTPException(404)
-    import struct,zlib
-    def chunk(t,d):return struct.pack('>I',len(d))+t+d+struct.pack('>I',zlib.crc32(t+d)&0xffffffff)
-    raw=bytearray()
-    for y in range(size):
-        raw.append(0)
-        for x in range(size):
-            u,v=x/size,y/size
-            col=(31+int(24*(1-v)),25+int(38*u),65+int(28*u))
-            for cx,top,bot in ((.32,.53,.75),(.50,.39,.75),(.68,.23,.75)):
-                if abs(u-cx)<.052 and top<v<bot:col=(90,232,179)
-                elif abs(u-cx)<.008 and top-.055<v<bot+.045:col=(168,239,219)
-            raw.extend(col)
-    png=b'\x89PNG\r\n\x1a\n'+chunk(b'IHDR',struct.pack('>IIBBBBB',size,size,8,2,0,0,0))+chunk(b'IDAT',zlib.compress(raw))+chunk(b'IEND',b'')
-    return Response(png,media_type='image/png',headers={'Cache-Control':'public, max-age=86400'})
