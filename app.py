@@ -239,3 +239,167 @@ def cached_news(symbol:str,exchange:str=''):
     except ValueError as e:raise HTTPException(400,str(e))
     with db() as c:r=c.execute('SELECT result FROM research WHERE symbol=?',(ident,)).fetchone()
     return json.loads(r[0]) if r else None
+
+# V5 additions. Single-user, long-only research tools.
+from fastapi.responses import Response
+from urllib.parse import urlparse
+from concurrent.futures import ThreadPoolExecutor
+from cryptography.hazmat.primitives.asymmetric import ec
+from cryptography.hazmat.primitives import serialization
+import base64
+
+def init_v5():
+    with db() as c:
+        c.execute('CREATE TABLE IF NOT EXISTS holdings(id INTEGER PRIMARY KEY, symbol TEXT, exchange TEXT, quantity REAL, cost REAL, currency TEXT)')
+        c.execute('CREATE TABLE IF NOT EXISTS discovery(symbol TEXT, exchange TEXT, stamp TEXT, result TEXT, PRIMARY KEY(symbol,exchange))')
+        c.execute('CREATE TABLE IF NOT EXISTS push_sub(endpoint TEXT PRIMARY KEY, data TEXT)')
+        c.execute('CREATE TABLE IF NOT EXISTS config(key TEXT PRIMARY KEY,value TEXT)')
+        if not c.execute("SELECT 1 FROM config WHERE key='vapid'").fetchone():
+            key=ec.generate_private_key(ec.SECP256R1())
+            pem=key.private_bytes(serialization.Encoding.PEM,serialization.PrivateFormat.PKCS8,serialization.NoEncryption()).decode()
+            c.execute("INSERT INTO config VALUES('vapid',?)",(pem,))
+
+old_init=init
+def init():
+    old_init(); init_v5()
+
+quote_cache={}; quote_lock=threading.Lock()
+def quote(s,exchange=''):
+    s=check_symbol(s); ident=(s,exchange)
+    with quote_lock:
+        old=quote_cache.get(ident)
+        if old and time.time()-old[0]<60:return old[1]
+    key=os.getenv('TWELVE_DATA_API_KEY')
+    if not key:raise ValueError('Market data API key missing')
+    p={'symbol':s,'apikey':key}
+    if exchange:p['exchange']=exchange
+    r=requests.get('https://api.twelvedata.com/quote',params=p,timeout=20);r.raise_for_status();j=r.json()
+    if 'close' not in j:raise ValueError('Quote unavailable on your data plan')
+    def num(k):
+        try:
+            v=float(j[k]);return v if math.isfinite(v) else None
+        except (KeyError,ValueError,TypeError):return None
+    result={k:j.get(k) for k in ('name','symbol','exchange','currency','datetime','timestamp','is_market_open')}
+    result.update(price=num('close'),change=num('change'),percent_change=num('percent_change'),received_at=time.strftime('%Y-%m-%d %H:%M:%S UTC',time.gmtime()))
+    with quote_lock:quote_cache[ident]=(time.time(),result)
+    return result
+
+@app.post('/api/quote')
+def api_quote(q:Query):
+    try:return quote(q.symbol,q.exchange)
+    except Exception:raise HTTPException(400,'Quote unavailable; verify ticker and market data entitlement')
+
+class Holding(BaseModel):
+    symbol:str; exchange:str=''; quantity:float=Field(gt=0,le=1e9); cost:float=Field(gt=0,le=1e12); currency:str=Field(min_length=3,max_length=3)
+@app.post('/api/portfolio')
+def add_holding(h:Holding):
+    try:s=check_symbol(h.symbol)
+    except ValueError as e:raise HTTPException(400,str(e))
+    with db() as c:c.execute('INSERT INTO holdings(symbol,exchange,quantity,cost,currency) VALUES(?,?,?,?,?)',(s,h.exchange,h.quantity,h.cost,h.currency.upper()))
+    return {'ok':True}
+@app.get('/api/portfolio')
+def holdings():
+    with db() as c:return [dict(r) for r in c.execute('SELECT * FROM holdings ORDER BY id DESC')]
+@app.delete('/api/portfolio/{id}')
+def remove_holding(id:int):
+    with db() as c:c.execute('DELETE FROM holdings WHERE id=?',(id,))
+    return {'ok':True}
+
+UNIVERSE=[('AAPL','NASDAQ'),('NVDA','NASDAQ'),('AMD','NASDAQ'),('TSLA','NASDAQ'),('MSFT','NASDAQ'),('AMZN','NASDAQ'),('META','NASDAQ'),('GOOGL','NASDAQ'),('PLTR','NASDAQ'),('SOFI','NASDAQ'),('LAES','NASDAQ'),('INTC','NASDAQ'),('IDEA','NSE'),('RELIANCE','NSE'),('TCS','NSE'),('INFY','NSE'),('SBIN','NSE'),('BTC/USD',''),('ETH/USD','')]
+discovery_lock=threading.Lock()
+def discover_one():
+    if not discovery_lock.acquire(False):return
+    try:
+        with db() as c:
+            prior={(r[0],r[1]):r[2] for r in c.execute('SELECT symbol,exchange,stamp FROM discovery')}
+        s,e=min(UNIVERSE,key=lambda x:prior.get(x,''))
+        if prior.get((s,e),'')>time.strftime('%Y-%m-%d %H:%M:%S',time.gmtime(time.time()-86400)):return
+        try:
+            rows,m=fetch(s,e); a=analyze(rows); result={k:a[k] for k in ('signal','trend','close','bar','rsi','relative_volume','resistance','support')};result['currency']=m.get('currency');result['name']=m.get('symbol',s)
+        except Exception:result={'signal':'UNAVAILABLE','trend':'Unknown'}
+        with db() as c:c.execute('INSERT OR REPLACE INTO discovery VALUES(?,?,CURRENT_TIMESTAMP,?)',(s,e,json.dumps(result)))
+        if result['signal']=='BUY WATCH':record(s,f'DISCOVERY WATCH | {s} {e}\nTechnical breakout candidate, closed bar {result["bar"]}. News not yet verified. No order placed.')
+    finally:discovery_lock.release()
+@app.get('/api/discovery')
+def discovery():
+    with db() as c:
+        enabled=c.execute("SELECT value FROM config WHERE key='discovery'").fetchone()
+        rows=[{'symbol':r['symbol'],'exchange':r['exchange'],'stamp':r['stamp'],**json.loads(r['result'])} for r in c.execute('SELECT * FROM discovery ORDER BY stamp DESC')]
+    return {'enabled':bool(enabled and enabled[0]=='1'),'universe':len(UNIVERSE),'rows':rows}
+class DiscoverySetting(BaseModel):enabled:bool
+@app.post('/api/discovery')
+def discovery_setting(q:DiscoverySetting):
+    with db() as c:c.execute("INSERT OR REPLACE INTO config VALUES('discovery',?)",('1' if q.enabled else '0',))
+    return {'ok':True}
+old_scan=_scan
+def _scan():
+    old_scan()
+    with db() as c:r=c.execute("SELECT value FROM config WHERE key='discovery'").fetchone()
+    if r and r[0]=='1':discover_one()
+
+class Backtest(Query):
+    capital:float=Field(default=200,gt=0,le=1e9)
+    fee_bps:float=Field(default=10,ge=0,le=500)
+def simulate(rows,capital=200,fee_bps=10):
+    # Historical close signals, next open fills, long only, all-in fractional units.
+    rows=rows[:-1]; cash=capital; qty=0; pending=None; trades=[]; curve=[]; peak=capital; dd=0; entry=None; cost=0; fee=fee_bps/10000
+    if len(rows)<63:raise ValueError('At least 63 completed candles required')
+    for i in range(60,len(rows)):
+        r=rows[i]; p=r['open']
+        if p<=0:raise ValueError('Invalid historical price')
+        if pending=='BUY WATCH' and not qty:
+            cost=cash;qty=cash/(p*(1+fee));cash=0;entry=r['time']
+        elif pending=='EXIT WATCH' and qty:
+            cash=qty*p*(1-fee);trades.append({'entry':entry,'exit':r['time'],'pnl':cash-cost});qty=0
+        equity=cash+qty*r['close']*(1-fee);peak=max(peak,equity);dd=max(dd,1-equity/peak);curve.append({'date':r['time'],'equity':round(equity,4)})
+        pending=analyze(rows[:i+1]+[r])['signal']
+    end=curve[-1]['equity'];return {'ending':end,'return_pct':100*(end/capital-1),'drawdown_pct':100*dd,'trades':trades,'win_rate':100*sum(t['pnl']>0 for t in trades)/len(trades) if trades else None,'curve':curve,'open_position':bool(qty),'benchmark_pct':100*(rows[-1]['close']/rows[60]['open']-1),'start':rows[60]['time'],'end':rows[-1]['time']}
+@app.post('/api/backtest')
+def backtest(q:Backtest):
+    try:rows,_=fetch(check_symbol(q.symbol),q.exchange);return simulate(rows,q.capital,q.fee_bps)
+    except Exception:raise HTTPException(400,'Backtest unavailable: verify historical data and ticker')
+
+def vapid_key():
+    with db() as c:return c.execute("SELECT value FROM config WHERE key='vapid'").fetchone()[0]
+@app.get('/api/push-key')
+def push_key():
+    k=serialization.load_pem_private_key(vapid_key().encode(),password=None)
+    return {'key':base64.urlsafe_b64encode(k.public_key().public_bytes(serialization.Encoding.X962,serialization.PublicFormat.UncompressedPoint)).decode().rstrip('=')}
+class Subscription(BaseModel):
+    endpoint:str; keys:dict[str,str]
+@app.post('/api/push-subscribe')
+def subscribe(q:Subscription):
+    u=urlparse(q.endpoint)
+    allowed=('fcm.googleapis.com','updates.push.services.mozilla.com','web.push.apple.com','notify.windows.com')
+    if u.scheme!='https' or u.username or u.password or u.port not in (None,443) or not any(u.hostname==a or (u.hostname or '').endswith('.'+a) for a in allowed):raise HTTPException(400,'Unsupported browser push endpoint')
+    if not all(q.keys.get(k) for k in ('p256dh','auth')):raise HTTPException(400,'Missing push keys')
+    with db() as c:c.execute('INSERT OR REPLACE INTO push_sub VALUES(?,?)',(q.endpoint,json.dumps({'endpoint':q.endpoint,'keys':q.keys})))
+    return {'ok':True}
+@app.post('/api/push-unsubscribe')
+def unsubscribe(q:Subscription):
+    with db() as c:c.execute('DELETE FROM push_sub WHERE endpoint=?',(q.endpoint,))
+    return {'ok':True}
+def send_push(message):
+    from pywebpush import webpush,WebPushException
+    with db() as c:subs=c.execute('SELECT * FROM push_sub').fetchall()
+    if not subs:return
+    k=serialization.load_pem_private_key(vapid_key().encode(),password=None)
+    private=base64.urlsafe_b64encode(k.private_numbers().private_value.to_bytes(32,'big')).decode().rstrip('=')
+    for s in subs:
+        try:webpush(subscription_info=json.loads(s['data']),data=json.dumps({'title':'TradeIntel AI','body':message[:500]}),vapid_private_key=private,vapid_claims={'sub':os.getenv('VAPID_SUBJECT') or ('https://'+os.getenv('RAILWAY_PUBLIC_DOMAIN','localhost'))},timeout=15)
+        except WebPushException as e:
+            if e.response is not None and e.response.status_code in (404,410):
+                with db() as c:c.execute('DELETE FROM push_sub WHERE endpoint=?',(s['endpoint'],))
+            logging.warning('Push delivery failed')
+old_record=record
+def record(symbol,message):
+    old_record(symbol,message)
+    try:send_push(message)
+    except Exception:logging.warning('Optional push unavailable')
+@app.get('/sw.js')
+def service_worker():
+    return Response("""self.addEventListener('push',e=>{let d={title:'TradeIntel AI',body:'New alert'};try{d=e.data.json()}catch(_){} e.waitUntil(self.registration.showNotification(d.title,{body:d.body,tag:'tradeintel-'+Date.now()}))});self.addEventListener('notificationclick',e=>{e.notification.close();e.waitUntil(clients.openWindow('/'))});""",media_type='application/javascript',headers={'Cache-Control':'no-cache'})
+@app.get('/manifest.json')
+def manifest():return {'name':'TradeIntel AI','short_name':'TradeIntel','start_url':'/','display':'standalone','background_color':'#0b1322','theme_color':'#302054','icons':[{'src':'/icon.svg','sizes':'any','type':'image/svg+xml'}]}
+@app.get('/icon.svg')
+def icon():return Response('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 192 192"><rect width="192" height="192" rx="40" fill="#302054"/><path d="M30 140L75 90L105 110L160 42" fill="none" stroke="#68e5b3" stroke-width="15"/></svg>',media_type='image/svg+xml')
