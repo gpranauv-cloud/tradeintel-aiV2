@@ -1,3 +1,7 @@
+# V7.1 UI parity update
+
+Replace app.py, index.html and README.md together if V7 is already installed; the complete eight-file release is also included. No new variables or database migrations. `/version` returns `7.1.0`. Back up the Railway volume first. Mobile navigation is fixed at the bottom and scrolls horizontally to Discover, Backtest and Settings. News cards require structured research; older reports remain available in an expandable section. Existing research may be cached until the configured interval expires. The news prompt clarifies unspecified exchange and requests plain field labels. Browser tests used mocked API responses at 320, 390 and 1280 pixels; native Safari, real API calls and push delivery are not verified. This update does not repair push registration or change trade rules.
+
 # TradeIntel AI V7 — Personal market terminal
 
 Release `7.0.0`. Private single-user research application. No brokerage connection or automated orders. Financial data and signals can be late, incorrect or unavailable.
