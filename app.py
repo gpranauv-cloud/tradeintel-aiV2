@@ -17,9 +17,9 @@ from fastapi import Request
 from fastapi.responses import RedirectResponse, JSONResponse, Response
 from urllib.parse import parse_qs
 COOKIE = 'tradeintel_session'
-RELEASE = '7.2.0'
+RELEASE = '7.3.0'
 PUBLIC = {'/version','/login','/sw.js','/manifest.json','/icon.svg','/app-icon/192.png','/app-icon/512.png'}
-LOGIN_HTML = """<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>TradeIntel AI · Sign in</title><link rel="manifest" href="/manifest.json"><link rel="apple-touch-icon" href="/app-icon/192.png"><style> *{box-sizing:border-box}body{margin:0;min-height:100dvh;display:grid;place-items:center;background:radial-gradient(ellipse at top left,#392b65,transparent 70%),#0c1423;color:#eaf0ff;font:16px system-ui;padding:24px}main{width:min(100%,420px);padding:30px;border:1px solid #485578;border-radius:24px;background:#172237;box-shadow:0 20px 80px #0005}img{width:68px;border-radius:18px}h1{letter-spacing:-1px;margin:12px 0}h1 span{color:#73e5b6}p{color:#aebbd0;line-height:1.5}label{display:block;margin:16px 0 6px}input:not([type=checkbox]){width:100%;padding:14px;border:1px solid #536180;background:#101a2a;color:white;border-radius:10px;font:inherit}button{width:100%;padding:15px;border:0;border-radius:10px;background:#7760d5;color:white;font:600 16px system-ui;margin-top:20px}small{color:#aebbd0}.error{color:#ff9ab0}</style></head><body><main><img src="/app-icon/192.png" alt=""><h1>TradeIntel <span>AI</span></h1><small>MARKET TERMINAL / V7.1</small><h2>Welcome back</h2><p>Sign in to your private trading dashboard.</p>ERROR_PLACEHOLDER<form method="post" action="/login"><label for="user">Username</label><input id="user" name="username" value="trader" autocomplete="username" required><label for="pass">Password</label><input id="pass" name="password" type="password" autocomplete="current-password" required><label><input type="checkbox" name="remember" value="yes" checked> Keep me signed in</label><button type="submit">Sign in</button></form><p><small>Private access · HTTPS session</small></p></main></body></html>"""
+LOGIN_HTML = """<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>TradeIntel AI · Sign in</title><link rel="manifest" href="/manifest.json"><link rel="apple-touch-icon" href="/app-icon/192.png"><style> *{box-sizing:border-box}body{margin:0;min-height:100dvh;display:grid;place-items:center;background:radial-gradient(ellipse at top left,#392b65,transparent 70%),#0c1423;color:#eaf0ff;font:16px system-ui;padding:24px}main{width:min(100%,420px);padding:30px;border:1px solid #485578;border-radius:24px;background:#172237;box-shadow:0 20px 80px #0005}img{width:68px;border-radius:18px}h1{letter-spacing:-1px;margin:12px 0}h1 span{color:#73e5b6}p{color:#aebbd0;line-height:1.5}label{display:block;margin:16px 0 6px}input:not([type=checkbox]){width:100%;padding:14px;border:1px solid #536180;background:#101a2a;color:white;border-radius:10px;font:inherit}button{width:100%;padding:15px;border:0;border-radius:10px;background:#7760d5;color:white;font:600 16px system-ui;margin-top:20px}small{color:#aebbd0}.error{color:#ff9ab0}</style></head><body><main><img src="/app-icon/192.png" alt=""><h1>TradeIntel <span>AI</span></h1><small>MARKET TERMINAL / V7.3</small><h2>Welcome back</h2><p>Sign in to your private trading dashboard.</p>ERROR_PLACEHOLDER<form method="post" action="/login"><label for="user">Username</label><input id="user" name="username" value="trader" autocomplete="username" required><label for="pass">Password</label><input id="pass" name="password" type="password" autocomplete="current-password" required><label><input type="checkbox" name="remember" value="yes" checked> Keep me signed in</label><button type="submit">Sign in</button></form><p><small>Private access · HTTPS session</small></p></main></body></html>"""
 def password_tag():
     return hashlib.sha256(('tradeintel-password:'+os.getenv('APP_PASSWORD','')).encode()).hexdigest()
 def token_hash(token):return hashlib.sha256(token.encode()).hexdigest()
@@ -46,10 +46,10 @@ def check_symbol(s):
 
 def fetch(s,exchange='',interval='1day'):
     key=os.getenv('TWELVE_DATA_API_KEY')
-    if not key: raise ValueError('TWELVE_DATA_API_KEY is missing')
+    
     p={'symbol':s,'interval':interval,'outputsize':250,'apikey':key}
     if exchange:p['exchange']=exchange
-    r=requests.get('https://api.twelvedata.com/time_series',params=p,timeout=25); r.raise_for_status(); j=r.json()
+    j=arm.get('time_series',p)
     if 'values' not in j:raise ValueError('Market data unavailable: '+str(j.get('message','unknown provider error'))[:180])
     rows=[]
     for v in reversed(j['values']):
@@ -125,6 +125,7 @@ def research(s,exchange,a,force=False):
 def _research(s,exchange,a,force=False):
     k=os.getenv('OPENAI_API_KEY'); ident=s+'@'+exchange
     if not k:raise ValueError('OPENAI_API_KEY is missing')
+    if arm.config()['mode']=='development':raise ValueError('AI research disabled in Development mode')
     if setting('ai_mode','hybrid')=='free':raise ValueError('AI research disabled in Free mode')
     with db() as c:
         old=c.execute('SELECT * FROM research WHERE symbol=?',(ident,)).fetchone()
@@ -179,6 +180,7 @@ def scan():
 def _scan():
     with db() as c:items=c.execute('SELECT * FROM watch WHERE enabled=1 ORDER BY symbol').fetchall()
     for w in items:
+        if not arm.allowed('scan',w['symbol'],w['exchange']):continue
         try:
             rows,meta=fetch(w['symbol'],w['exchange']); a=analyze(rows)
             try:
@@ -198,7 +200,12 @@ def _scan():
 stop_event=threading.Event()
 def worker():
     while not stop_event.is_set():
-        scan(); stop_event.wait(max(300,int(os.getenv('SCAN_SECONDS','900'))))
+        token=arm_source.set('scan')
+        try:
+            if arm.config()['mode'] in ('economy','active'):scan()
+        except Exception:logging.exception('Scan worker error')
+        finally:arm_source.reset(token)
+        stop_event.wait(max(300,int(os.getenv('SCAN_SECONDS','3600'))))
 @asynccontextmanager
 async def lifespan(app):
     Path(DB).parent.mkdir(parents=True,exist_ok=True); init(); stop_event.clear(); t=threading.Thread(target=worker,daemon=True); t.start(); threading.Thread(target=price_worker,daemon=True).start(); yield; stop_event.set()
@@ -268,7 +275,12 @@ def api_analyze(q:Query):
 @app.post('/api/research')
 def api_research(q:Query):
     try:
-        s=check_symbol(q.symbol); rows,_=fetch(s,q.exchange); return research(s,q.exchange,analyze(rows))
+        s=check_symbol(q.symbol); old=cached_news(s,q.exchange)
+        if old:
+            with db() as c:r=c.execute('SELECT stamp FROM research WHERE symbol=?',(s+'@'+q.exchange,)).fetchone()
+            if r and time.time()-r[0]<max(1800,int(os.getenv('NEWS_SECONDS','14400'))):return old
+        if arm.config()['mode']=='development':raise ValueError('AI research disabled in Development mode')
+        rows,_=fetch(s,q.exchange); return research(s,q.exchange,analyze(rows))
     except Exception as e:raise HTTPException(400,str(e) if isinstance(e,ValueError) else 'Research request failed')
 @app.get('/api/watch')
 def get_watch():
@@ -296,7 +308,7 @@ def monitor():
     with db() as c:
         c.execute('CREATE TABLE IF NOT EXISTS usage(day TEXT PRIMARY KEY,count INTEGER)')
         row=c.execute('SELECT count FROM usage WHERE day=?',(time.strftime('%Y-%m-%d',time.gmtime()),)).fetchone()
-        return {'enabled':c.execute('SELECT count(*) FROM watch WHERE enabled=1').fetchone()[0],'used':row[0] if row else 0,'limit':research_limit(),'scan_seconds':max(300,int(os.getenv('SCAN_SECONDS','900'))),'news_seconds':max(1800,int(os.getenv('NEWS_SECONDS','3600')))}
+        return {'enabled':c.execute('SELECT count(*) FROM watch WHERE enabled=1').fetchone()[0],'used':row[0] if row else 0,'limit':research_limit(),'scan_seconds':max(300,int(os.getenv('SCAN_SECONDS','3600'))),'news_seconds':max(1800,int(os.getenv('NEWS_SECONDS','3600')))}
 
 @app.get('/api/scan-status')
 def scan_status():
@@ -336,28 +348,25 @@ def init():
 
 quote_cache={}; quote_lock=threading.Lock()
 def quote(s,exchange=''):
-    s=check_symbol(s); ident=(s,exchange)
-    with quote_lock:
-        old=quote_cache.get(ident)
-        if old and time.time()-old[0]<60:return old[1]
+    s=check_symbol(s)
     key=os.getenv('TWELVE_DATA_API_KEY')
-    if not key:raise ValueError('Market data API key missing')
+    
     p={'symbol':s,'apikey':key}
     if exchange:p['exchange']=exchange
-    r=requests.get('https://api.twelvedata.com/quote',params=p,timeout=20);r.raise_for_status();j=r.json()
+    j=arm.get('quote',p)
     if 'close' not in j:raise ValueError('Quote unavailable on your data plan')
     def num(k):
         try:
             v=float(j[k]);return v if math.isfinite(v) else None
         except (KeyError,ValueError,TypeError):return None
     result={k:j.get(k) for k in ('name','symbol','exchange','currency','datetime','timestamp','is_market_open')}
-    result.update(price=num('close'),change=num('change'),percent_change=num('percent_change'),received_at=time.strftime('%Y-%m-%d %H:%M:%S UTC',time.gmtime()))
-    with quote_lock:quote_cache[ident]=(time.time(),result)
+    result.update(cache_stale=bool(j.get('_arm_stale')),price=num('close'),change=num('change'),percent_change=num('percent_change'),received_at=time.strftime('%Y-%m-%d %H:%M:%S UTC',time.gmtime(j.get('_arm_received',time.time()))))
     return result
 
 @app.post('/api/quote')
 def api_quote(q:Query):
     try:return quote(q.symbol,q.exchange)
+    except ValueError as e:raise HTTPException(400,str(e))
     except Exception:raise HTTPException(400,'Quote unavailable; verify ticker and market data entitlement')
 
 class Holding(BaseModel):
@@ -383,7 +392,9 @@ def discover_one():
     try:
         with db() as c:
             prior={(r[0],r[1]):r[2] for r in c.execute('SELECT symbol,exchange,stamp FROM discovery')}
-        s,e=min(UNIVERSE,key=lambda x:prior.get(x,''))
+        eligible=[(s,e) for s,e in UNIVERSE if arm.allowed('discover',s,e)]
+        if not eligible:return
+        s,e=min(eligible,key=lambda x:prior.get(x,''))
         if prior.get((s,e),'')>time.strftime('%Y-%m-%d %H:%M:%S',time.gmtime(time.time()-86400)):return
         try:
             rows,m=fetch(s,e); a=analyze(rows); result={k:a[k] for k in ('signal','trend','close','bar','rsi','relative_volume','resistance','support')};result['currency']=m.get('currency');result['name']=m.get('symbol',s)
@@ -406,7 +417,10 @@ old_scan=_scan
 def _scan():
     old_scan()
     with db() as c:r=c.execute("SELECT value FROM config WHERE key='discovery'").fetchone()
-    if r and r[0]=='1':discover_one()
+    if r and r[0]=='1' and arm.config()['discover']:
+        token=arm_source.set('discover')
+        try:discover_one()
+        finally:arm_source.reset(token)
 
 class Backtest(Query):
     days:int=Field(default=126,ge=20,le=189)
@@ -503,6 +517,7 @@ def app_icon(size:int):
 init_previous=init
 def init():
     init_previous()
+    arm.init()
     with db() as c:
         c.execute('CREATE TABLE IF NOT EXISTS price_alerts(id INTEGER PRIMARY KEY, symbol TEXT NOT NULL, exchange TEXT NOT NULL, direction TEXT NOT NULL, target REAL NOT NULL, purpose TEXT NOT NULL, repeat INTEGER NOT NULL, enabled INTEGER NOT NULL DEFAULT 1, last_price REAL, last_quote TEXT, checked TEXT, error TEXT, fired INTEGER NOT NULL DEFAULT 0)')
 
@@ -578,6 +593,7 @@ def price_scan():
     for a in rows:groups.setdefault((a['symbol'],a['exchange']),[]).append(a)
     for (s,e),alerts in groups.items():
         if stop_event.is_set():break
+        if not arm.allowed('alerts',s,e):continue
         try:
             q=quote(s,e)
             for a in alerts:evaluate_price_alert(a,q)
@@ -588,9 +604,12 @@ def price_scan():
 
 def price_worker():
     while not stop_event.is_set():
-        try:price_scan()
+        token=arm_source.set('alerts')
+        try:
+            if arm.config()['mode'] in ('economy','active'):price_scan()
         except Exception:logging.exception('Price worker error')
-        stop_event.wait(max(60,int(os.getenv('PRICE_ALERT_SECONDS','120'))))
+        finally:arm_source.reset(token)
+        stop_event.wait(max(120 if arm.config()['mode']=='active' else 900,int(os.getenv('PRICE_ALERT_SECONDS','120'))))
 
 def trade_plan(a):
     atr=a.get('atr');support=a.get('support');res=a.get('resistance');p=a.get('close')
@@ -636,11 +655,8 @@ search_cache={}
 def symbol_search(q:str, market:str='All'):
     q=q.strip()[:80]
     if len(q)<2:return []
-    key=(q.casefold(),market)
-    old=search_cache.get(key)
-    if old and time.time()-old[0]<3600:return old[1]
     try:
-        r=requests.get('https://api.twelvedata.com/symbol_search',params={'symbol':q,'outputsize':30,'apikey':os.environ['TWELVE_DATA_API_KEY']},timeout=12);r.raise_for_status();j=r.json()
+        j=arm.get('symbol_search',{'symbol':q,'outputsize':30})
         if not isinstance(j.get('data'),list):raise ValueError()
         out=[]
         for x in j['data']:
@@ -652,8 +668,7 @@ def symbol_search(q:str, market:str='All'):
             if market=='ETF' and 'etf' not in typ.lower():continue
             out.append(dict(symbol=sym,name=x.get('instrument_name') or sym,exchange=exchange,currency=x.get('currency',''),type=typ,country=country))
         out.sort(key=lambda x:(x['symbol'].upper()!=q.upper(),not x['symbol'].upper().startswith(q.upper())))
-        if len(search_cache)>500:search_cache.clear()
-        search_cache[key]=(time.time(),out[:12]);return out[:12]
+        return out[:12]
     except Exception:raise HTTPException(503,'Symbol lookup unavailable; enter ticker and exchange manually.')
 
 @lru_cache(maxsize=8)
@@ -729,5 +744,26 @@ def nearby_endpoint(q:NearbyQuery):
     try:
         rows,meta=fetch(check_symbol(q.symbol),q.exchange,intervals[q.horizon]);a=timeframe_analysis(rows); quoted=quote(q.symbol,q.exchange)
         if meta.get('currency') and quoted.get('currency') and meta['currency']!=quoted['currency']:raise ValueError('Quote and chart currency mismatch')
+        if quoted.get('cache_stale'):raise ValueError('Fresh quote unavailable; nearby plan paused')
         d=nearby_plan(rows,a,quoted.get('price'),q.horizon);d.update(interval=intervals[q.horizon],quote_time=quoted.get('datetime'),currency=quoted.get('currency'));return d
+    except ValueError as e:raise HTTPException(400,str(e))
     except Exception:raise HTTPException(400,'Nearby analysis unavailable; check data plan and selected timeframe.')
+
+# V7.3 centralized market data resource manager
+from arm import Gateway, source as arm_source
+arm=Gateway(DB,market_clock)
+class ResourceConfig(BaseModel):
+    mode:str='development'; budget:int=Field(default=0,ge=0,le=750); minute:int=Field(default=7,ge=1,le=7)
+    scan:bool=False; alerts:bool=False; discover:bool=False; closed:bool=True
+@app.get('/api/resources')
+def resources():return arm.summary()
+@app.post('/api/resources')
+def resource_settings(q:ResourceConfig):
+    try:return arm.save(q.model_dump())
+    except ValueError as e:raise HTTPException(400,str(e))
+@app.middleware('http')
+async def arm_attribution(request:Request,call_next):
+    paths={'/api/quote':'quote','/api/trade-plan':'chart','/api/analyze':'analysis','/api/nearby-plan':'nearby','/api/backtest':'backtest','/api/research':'research','/api/symbol-search':'search'}
+    token=arm_source.set('startup' if request.headers.get('X-TradeIntel-Startup')=='1' else paths.get(request.url.path,'manual'))
+    try:return await call_next(request)
+    finally:arm_source.reset(token)
