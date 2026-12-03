@@ -60,12 +60,13 @@ CREATE TABLE IF NOT EXISTS arm_pause(id INTEGER PRIMARY KEY CHECK(id=1), until R
             with closing(self.db()) as c,c:
                 old=c.execute('SELECT * FROM arm_cache WHERE key=?',(key,)).fetchone()
                 ttl=86400 if ep=='symbol_search' else (300 if d['mode']!='active' else 120) if ep=='quote' else {'15min':900,'1h':3600,'1day':21600,'1week':86400,'1month':86400}.get(p.get('interval'),900)
-                if old and now-old['stamp']<ttl and not (kind in ('scan','alerts','discover') and not self.allowed(kind,s,e)):
+                if old and now-old['stamp']<ttl and not (kind=='simulator' and (d['mode'] not in ('economy','active') or self.market(s,e)!='open')) and not (kind in ('scan','alerts','discover') and not self.allowed(kind,s,e)):
                     self.log(c,ep,s,'cache');data=json.loads(old['payload'])
                     if d['mode']=='development' and ep=='quote':data['_arm_stale']=True
                     return data
                 reason=None
                 if d['mode']=='development':reason='offline'
+                elif kind=='simulator' and (d['mode'] not in ('economy','active') or self.market(s,e)!='open'):reason='simulator paused'
                 elif kind=='startup' and d['mode']=='manual':reason='manual mode; refresh explicitly'
                 elif kind in ('scan','alerts','discover') and not self.allowed(kind,s,e):reason='monitor paused'
                 elif old and ep=='quote' and d['closed'] and self.market(s,e)=='closed' and kind!='refresh' and now-old['stamp']<86400:reason='closed cache'
@@ -78,12 +79,12 @@ CREATE TABLE IF NOT EXISTS arm_pause(id INTEGER PRIMARY KEY CHECK(id=1), until R
                 minute=c.execute('SELECT COALESCE(SUM(credits),0) FROM arm_log WHERE stamp>?',(now-60,)).fetchone()[0]
                 if daily>=d['budget']:reason=reason or 'daily budget'
                 # Reserve last 20% of the daily allowance for explicit user requests and price alerts.
-                if kind in ('scan','discover') and daily>=int(d['budget']*.8):reason=reason or 'background reserve' 
+                if kind in ('scan','discover','simulator') and daily>=int(d['budget']*.8):reason=reason or 'background reserve' 
                 if minute>=d['minute']:reason=reason or 'minute budget'
                 if reason:
                     self.log(c,ep,s,reason)
                     # Never feed stale quotes to live alerts or stale analyses to buy/sell logic.
-                    if old and (ep=='symbol_search' or (ep=='quote' and kind not in ('alerts','scan','discover','nearby'))):
+                    if old and (ep=='symbol_search' or (ep=='quote' and kind not in ('alerts','scan','discover','nearby','simulator'))):
                         data=json.loads(old['payload']);data['_arm_stale']=True;return data
                     c.commit();raise Blocked('Market data blocked: '+reason)
                 token=os.getenv('TWELVE_DATA_API_KEY')
