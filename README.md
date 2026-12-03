@@ -1,3 +1,7 @@
+# V7.6.1 — Full-width workspace patch
+
+Desktop content now starts immediately after the fixed 190px navigation and fills the remaining viewport. Responsive multi-column layouts preserve existing controls, data, and simulator logic. Mobile retains the V7.6 layout. Replace index.html and app.py from this package; no database migration or variable changes are needed. Simulator strategy version remains 7.6.0 intentionally.
+
 # TradeIntel AI V7.2
 
 Replace app.py, index.html, requirements.txt and README.md together in the existing Railway-connected repository. Back up the volume first. No new secrets. /version returns 7.2.0.
