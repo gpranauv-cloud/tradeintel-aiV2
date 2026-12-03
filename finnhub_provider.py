@@ -46,6 +46,7 @@ INSERT OR IGNORE INTO finn_config VALUES(1,1,300,30);''')
                 reason=None
                 if mode['mode']=='development':reason='offline'
                 elif not self.configured():reason='provider disabled or key missing'
+                elif kind=='simulator' and (mode['mode'] not in ('economy','active') or self.arm.market(symbol,exchange)!='open'):reason='simulator paused'
                 elif kind=='startup' and mode['mode']=='manual':reason='manual startup'
                 elif background and not self.arm.allowed(kind,symbol,exchange):reason='monitor paused'
                 if old and now-old['stamp']<ttl and not reason:
@@ -57,12 +58,12 @@ INSERT OR IGNORE INTO finn_config VALUES(1,1,300,30);''')
                 pause=c.execute('SELECT until FROM finn_pause WHERE id=1').fetchone()
                 cap=min(cfg['budget'],{'development':0,'manual':100,'economy':300,'active':3000}[mode['mode']])
                 if used>=cap:reason=reason or 'daily budget'
-                if kind in ('scan','discover') and used>=int(cap*.8):reason=reason or 'background reserve'
+                if kind in ('scan','discover','simulator') and used>=int(cap*.8):reason=reason or 'background reserve'
                 if minute>=cfg['minute']:reason=reason or 'minute budget'
                 if pause and pause[0]>now:reason=reason or 'provider cooldown'
                 if reason:
                     log(c,reason);c.commit()
-                    if old and not background and kind!='nearby':
+                    if old and not background and kind not in ('nearby','simulator'):
                         data=json.loads(old['payload']);data['_arm_stale']=True;return data
                     raise Blocked('Finnhub blocked: '+reason)
                 rid=log(c,'reserved',1)
