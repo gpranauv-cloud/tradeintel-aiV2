@@ -17,9 +17,9 @@ from fastapi import Request
 from fastapi.responses import RedirectResponse, JSONResponse, Response
 from urllib.parse import parse_qs
 COOKIE = 'tradeintel_session'
-RELEASE = '7.5.0'
+RELEASE = '7.6.0'
 PUBLIC = {'/version','/login','/sw.js','/manifest.json','/icon.svg','/app-icon/192.png','/app-icon/512.png'}
-LOGIN_HTML = """<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>TradeIntel AI · Sign in</title><link rel="manifest" href="/manifest.json"><link rel="apple-touch-icon" href="/app-icon/192.png"><style> *{box-sizing:border-box}body{margin:0;min-height:100dvh;display:grid;place-items:center;background:radial-gradient(ellipse at top left,#392b65,transparent 70%),#0c1423;color:#eaf0ff;font:16px system-ui;padding:24px}main{width:min(100%,420px);padding:30px;border:1px solid #485578;border-radius:24px;background:#172237;box-shadow:0 20px 80px #0005}img{width:68px;border-radius:18px}h1{letter-spacing:-1px;margin:12px 0}h1 span{color:#73e5b6}p{color:#aebbd0;line-height:1.5}label{display:block;margin:16px 0 6px}input:not([type=checkbox]){width:100%;padding:14px;border:1px solid #536180;background:#101a2a;color:white;border-radius:10px;font:inherit}button{width:100%;padding:15px;border:0;border-radius:10px;background:#7760d5;color:white;font:600 16px system-ui;margin-top:20px}small{color:#aebbd0}.error{color:#ff9ab0}</style></head><body><main><img src="/app-icon/192.png" alt=""><h1>TradeIntel <span>AI</span></h1><small>MARKET TERMINAL / V7.5</small><h2>Welcome back</h2><p>Sign in to your private trading dashboard.</p>ERROR_PLACEHOLDER<form method="post" action="/login"><label for="user">Username</label><input id="user" name="username" value="trader" autocomplete="username" required><label for="pass">Password</label><input id="pass" name="password" type="password" autocomplete="current-password" required><label><input type="checkbox" name="remember" value="yes" checked> Keep me signed in</label><button type="submit">Sign in</button></form><p><small>Private access · HTTPS session</small></p></main></body></html>"""
+LOGIN_HTML = """<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>TradeIntel AI · Sign in</title><link rel="manifest" href="/manifest.json"><link rel="apple-touch-icon" href="/app-icon/192.png"><style> *{box-sizing:border-box}body{margin:0;min-height:100dvh;display:grid;place-items:center;background:radial-gradient(ellipse at top left,#392b65,transparent 70%),#0c1423;color:#eaf0ff;font:16px system-ui;padding:24px}main{width:min(100%,420px);padding:30px;border:1px solid #485578;border-radius:24px;background:#172237;box-shadow:0 20px 80px #0005}img{width:68px;border-radius:18px}h1{letter-spacing:-1px;margin:12px 0}h1 span{color:#73e5b6}p{color:#aebbd0;line-height:1.5}label{display:block;margin:16px 0 6px}input:not([type=checkbox]){width:100%;padding:14px;border:1px solid #536180;background:#101a2a;color:white;border-radius:10px;font:inherit}button{width:100%;padding:15px;border:0;border-radius:10px;background:#7760d5;color:white;font:600 16px system-ui;margin-top:20px}small{color:#aebbd0}.error{color:#ff9ab0}</style></head><body><main><img src="/app-icon/192.png" alt=""><h1>TradeIntel <span>AI</span></h1><small>MARKET TERMINAL / V7.6</small><h2>Welcome back</h2><p>Sign in to your private trading dashboard.</p>ERROR_PLACEHOLDER<form method="post" action="/login"><label for="user">Username</label><input id="user" name="username" value="trader" autocomplete="username" required><label for="pass">Password</label><input id="pass" name="password" type="password" autocomplete="current-password" required><label><input type="checkbox" name="remember" value="yes" checked> Keep me signed in</label><button type="submit">Sign in</button></form><p><small>Private access · HTTPS session</small></p></main></body></html>"""
 def password_tag():
     return hashlib.sha256(('tradeintel-password:'+os.getenv('APP_PASSWORD','')).encode()).hexdigest()
 def token_hash(token):return hashlib.sha256(token.encode()).hexdigest()
@@ -208,7 +208,7 @@ def worker():
         stop_event.wait(max(300,int(os.getenv('SCAN_SECONDS','3600'))))
 @asynccontextmanager
 async def lifespan(app):
-    Path(DB).parent.mkdir(parents=True,exist_ok=True); init(); stop_event.clear(); t=threading.Thread(target=worker,daemon=True); t.start(); threading.Thread(target=price_worker,daemon=True).start(); yield; stop_event.set()
+    Path(DB).parent.mkdir(parents=True,exist_ok=True); init(); simulator.init(); stop_event.clear(); threading.Thread(target=sim_worker,daemon=True).start(); t=threading.Thread(target=worker,daemon=True); t.start(); threading.Thread(target=price_worker,daemon=True).start(); yield; stop_event.set()
 app=FastAPI(lifespan=lifespan,docs_url=None,redoc_url=None,openapi_url=None)
 @app.middleware('http')
 async def session_guard(request:Request,call_next):
@@ -269,7 +269,7 @@ def home():return (ROOT/'index.html').read_text()
 @app.post('/api/analyze')
 def api_analyze(q:Query):
     try:
-        if q.interval not in ('1day','1h','1week','1month','1year'):raise ValueError('Unsupported timeframe')
+        if q.interval not in ('15min','1day','1h','1week','1month','1year'):raise ValueError('Unsupported timeframe')
         rows,meta=fetch(check_symbol(q.symbol),q.exchange,'1month' if q.interval=='1year' else q.interval); rows=yearly_rows(rows) if q.interval=='1year' else rows; return {'rows':rows,'meta':meta,'analysis':timeframe_analysis(rows,q.interval=='1year')}
     except Exception as e:raise HTTPException(400,str(e) if isinstance(e,ValueError) else 'Market data request failed')
 @app.post('/api/research')
@@ -347,13 +347,15 @@ def init():
         c.execute('CREATE TABLE IF NOT EXISTS login_attempts(stamp REAL NOT NULL)')
 
 quote_cache={}; quote_lock=threading.Lock()
-def quote(s,exchange=''):
+def quote(s,exchange='',require_finnhub=False):
     s=check_symbol(s)
     key=os.getenv('TWELVE_DATA_API_KEY')
     
     p={'symbol':s,'apikey':key}
     if exchange:p['exchange']=exchange
-    j=finn.get('quote',s,exchange) if eligible(s,exchange) and finn.configured() else arm.get('quote',p)
+    use_finn=eligible(s,exchange) and finn.configured()
+    if require_finnhub and not use_finn:raise ValueError('Simulator requires enabled Finnhub US quote access')
+    j=finn.get('quote',s,exchange) if use_finn else arm.get('quote',p)
     if 'close' not in j:raise ValueError('Quote unavailable on your data plan')
     def num(k):
         try:
@@ -397,7 +399,7 @@ def discover_one():
         s,e=min(eligible,key=lambda x:prior.get(x,''))
         if prior.get((s,e),'')>time.strftime('%Y-%m-%d %H:%M:%S',time.gmtime(time.time()-86400)):return
         try:
-            rows,m=fetch(s,e); a=analyze(rows); result={k:a[k] for k in ('signal','trend','close','bar','rsi','relative_volume','resistance','support')};result['currency']=m.get('currency');result['name']=m.get('symbol',s)
+            rows,m=fetch(s,e); a=analyze(rows); result={k:a[k] for k in ('signal','trend','close','bar','rsi','relative_volume','resistance','support')};result['currency']=m.get('currency');result['name']=m.get('symbol',s);result['sparkline']=[r['close'] for r in rows[-21:-1]]
         except Exception:result={'signal':'UNAVAILABLE','trend':'Unknown'}
         with db() as c:c.execute('INSERT OR REPLACE INTO discovery VALUES(?,?,CURRENT_TIMESTAMP,?)',(s,e,json.dumps(result)))
         if result['signal']=='BUY WATCH':record(s,f'DISCOVERY WATCH | {s} {e}\nTechnical breakout candidate, closed bar {result["bar"]}. News not yet verified. No order placed.')
@@ -786,3 +788,69 @@ def company_news_cached(symbol:str,exchange:str=''):
 def company_news(q:Query):
     try:return finn.get('company-news',check_symbol(q.symbol),q.exchange)
     except ValueError as e:raise HTTPException(400,str(e))
+
+# V7.6 paper trading: same technical engine, separate virtual account.
+from simulator import Simulator
+from datetime import datetime, timezone
+
+def sim_analysis(symbol,exchange,price,stamp):
+    rows,meta=fetch(symbol,exchange,'1h')
+    if len(rows)<61 or meta.get('currency')!='USD':raise ValueError('Insufficient USD hourly candles')
+    if meta.get('symbol') and str(meta['symbol']).upper()!=symbol:raise ValueError('Historical instrument mismatch')
+    if meta.get('exchange') and str(meta['exchange']).upper()!=exchange:raise ValueError('Historical exchange mismatch')
+    if any(not all(math.isfinite(r[k]) and r[k]>0 for k in ('open','high','low','close')) or not math.isfinite(r['volume']) or r['volume']<0 or r['low']>min(r['open'],r['close']) or r['high']<max(r['open'],r['close']) for r in rows):raise ValueError('Invalid historical OHLCV data')
+    # Provider timestamps are exchange-local unless explicitly timezone-aware.
+    bar=pd.Timestamp(rows[-2]['time']); bar=bar.tz_localize(meta.get('exchange_timezone') or 'America/New_York') if bar.tzinfo is None else bar
+    age=stamp-bar.timestamp()-3600
+    session=market_clock(exchange,symbol); op=datetime.fromisoformat(session['start']).timestamp() if session.get('state')=='open' else stamp
+    if age<0 or age>4*86400 or (stamp-op>=7200 and age>7200):raise ValueError('Completed candle timestamp unavailable or stale')
+    a=timeframe_analysis(rows); d=nearby_plan(rows,a,price,'swing')
+    from visual import roadmap
+    d.update(roadmap=roadmap(rows,a,price,'swing'),technical=a,interval='1h')
+    return d
+
+def sim_deadline(days):
+    cal=calendar_for('XNYS'); now=pd.Timestamp.now(tz='UTC'); labels=cal.sessions_in_range(now.normalize().tz_localize(None),now.normalize().tz_localize(None)+pd.Timedelta(days=100))
+    closes=[cal.session_close(x).timestamp() for x in labels if cal.session_close(x)>now]
+    if len(closes)<days:raise ValueError('Trading calendar unavailable for testing period')
+    return closes[days-1]
+
+simulator=Simulator(db,market_clock,lambda s,e:quote(s,e,require_finnhub=True),sim_analysis,lambda:arm.config()['mode'] in ('economy','active'),sim_deadline)
+class SimStock(BaseModel):
+    symbol:str; exchange:str
+class SimConfig(BaseModel):
+    stocks:list[SimStock]=Field(min_length=1,max_length=5)
+    capital:float=Field(default=200,ge=10,le=1000000)
+    interval:int=Field(default=15,ge=5,le=60)
+    days:int=Field(default=5,ge=1,le=30)
+    allocation_pct:float=Field(default=20,gt=0,le=100)
+    risk_pct:float=Field(default=1,gt=0,le=5)
+    fee:float=Field(default=.05,ge=0,le=10)
+    slippage_bps:float=Field(default=10,ge=0,le=100)
+class SimControl(BaseModel):
+    action:str
+@app.get('/api/simulator')
+def sim_report(session_id:int|None=None,full:bool=False):return simulator.report(session_id,full)
+@app.post('/api/simulator')
+def sim_create(q:SimConfig):
+    try:
+        cfg=q.model_dump(); seen=set()
+        for item in cfg['stocks']:
+            item['symbol']=check_symbol(item['symbol']); item['exchange']=item['exchange'].strip().upper()
+            if item['exchange'] not in ('NASDAQ','NYSE','NYSE ARCA') or not eligible(item['symbol'],item['exchange']) or item['symbol'] in seen:raise ValueError('Choose distinct US symbols with explicit supported exchanges')
+            seen.add(item['symbol'])
+        return {'id':simulator.create(cfg)}
+    except ValueError as e:raise HTTPException(400,str(e))
+@app.post('/api/simulator/{sid}')
+def sim_control(sid:int,q:SimControl):
+    try:
+        if q.action=='start' and (not finn.configured() or not os.getenv('TWELVE_DATA_API_KEY')):raise ValueError('Simulator requires enabled Finnhub and Twelve Data API keys')
+        simulator.control(sid,q.action);return simulator.report(sid)
+    except ValueError as e:raise HTTPException(400,str(e))
+def sim_worker():
+    while not stop_event.is_set():
+        token=arm_source.set('simulator')
+        try:simulator.cycle()
+        except Exception:logging.exception('Simulator cycle failed')
+        finally:arm_source.reset(token)
+        stop_event.wait(10)
