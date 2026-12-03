@@ -17,7 +17,7 @@ from fastapi import Request
 from fastapi.responses import RedirectResponse, JSONResponse, Response
 from urllib.parse import parse_qs
 COOKIE = 'tradeintel_session'
-RELEASE = '7.1.0'
+RELEASE = '7.2.0'
 PUBLIC = {'/version','/login','/sw.js','/manifest.json','/icon.svg','/app-icon/192.png','/app-icon/512.png'}
 LOGIN_HTML = """<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>TradeIntel AI · Sign in</title><link rel="manifest" href="/manifest.json"><link rel="apple-touch-icon" href="/app-icon/192.png"><style> *{box-sizing:border-box}body{margin:0;min-height:100dvh;display:grid;place-items:center;background:radial-gradient(ellipse at top left,#392b65,transparent 70%),#0c1423;color:#eaf0ff;font:16px system-ui;padding:24px}main{width:min(100%,420px);padding:30px;border:1px solid #485578;border-radius:24px;background:#172237;box-shadow:0 20px 80px #0005}img{width:68px;border-radius:18px}h1{letter-spacing:-1px;margin:12px 0}h1 span{color:#73e5b6}p{color:#aebbd0;line-height:1.5}label{display:block;margin:16px 0 6px}input:not([type=checkbox]){width:100%;padding:14px;border:1px solid #536180;background:#101a2a;color:white;border-radius:10px;font:inherit}button{width:100%;padding:15px;border:0;border-radius:10px;background:#7760d5;color:white;font:600 16px system-ui;margin-top:20px}small{color:#aebbd0}.error{color:#ff9ab0}</style></head><body><main><img src="/app-icon/192.png" alt=""><h1>TradeIntel <span>AI</span></h1><small>MARKET TERMINAL / V7.1</small><h2>Welcome back</h2><p>Sign in to your private trading dashboard.</p>ERROR_PLACEHOLDER<form method="post" action="/login"><label for="user">Username</label><input id="user" name="username" value="trader" autocomplete="username" required><label for="pass">Password</label><input id="pass" name="password" type="password" autocomplete="current-password" required><label><input type="checkbox" name="remember" value="yes" checked> Keep me signed in</label><button type="submit">Sign in</button></form><p><small>Private access · HTTPS session</small></p></main></body></html>"""
 def password_tag():
@@ -627,3 +627,107 @@ def simulate_v7(rows,q):
         equity=cash+qty*r['close']*(1-fee);peak=max(peak,equity);dd=max(dd,1-equity/peak);curve.append({'date':r['time'],'equity':round(equity,4)})
         a=analyze(rows[:i+1]+[r]);pending=a['signal'] if q.strategy=='breakout' else 'BUY WATCH' if a['trend']=='Bullish' else 'EXIT WATCH' if a['trend']=='Bearish' else 'WAIT'
     end=curve[-1]['equity'];return {'ending':end,'return_pct':100*(end/q.capital-1),'drawdown_pct':100*dd,'trades':trades,'win_rate':100*sum(t['pnl']>0 for t in trades)/len(trades) if trades else None,'curve':curve,'open_position':bool(qty),'benchmark_pct':100*(rows[-1]['close']/rows[start]['open']-1),'start':rows[start]['time'],'end':rows[-1]['time']}
+
+# V7.2: cached instrument search, regular-session calendar and local price levels.
+from datetime import datetime, timezone
+from functools import lru_cache
+search_cache={}
+@app.get('/api/symbol-search')
+def symbol_search(q:str, market:str='All'):
+    q=q.strip()[:80]
+    if len(q)<2:return []
+    key=(q.casefold(),market)
+    old=search_cache.get(key)
+    if old and time.time()-old[0]<3600:return old[1]
+    try:
+        r=requests.get('https://api.twelvedata.com/symbol_search',params={'symbol':q,'outputsize':30,'apikey':os.environ['TWELVE_DATA_API_KEY']},timeout=12);r.raise_for_status();j=r.json()
+        if not isinstance(j.get('data'),list):raise ValueError()
+        out=[]
+        for x in j['data']:
+            typ=str(x.get('instrument_type','')); country=str(x.get('country','')); exchange=str(x.get('exchange','')); sym=str(x.get('symbol',''))
+            if not re.fullmatch(r'[A-Za-z0-9./_-]{1,24}',sym):continue
+            if market=='US' and country!='United States':continue
+            if market=='India' and country!='India':continue
+            if market=='Crypto' and 'crypto' not in typ.lower():continue
+            if market=='ETF' and 'etf' not in typ.lower():continue
+            out.append(dict(symbol=sym,name=x.get('instrument_name') or sym,exchange=exchange,currency=x.get('currency',''),type=typ,country=country))
+        out.sort(key=lambda x:(x['symbol'].upper()!=q.upper(),not x['symbol'].upper().startswith(q.upper())))
+        if len(search_cache)>500:search_cache.clear()
+        search_cache[key]=(time.time(),out[:12]);return out[:12]
+    except Exception:raise HTTPException(503,'Symbol lookup unavailable; enter ticker and exchange manually.')
+
+@lru_cache(maxsize=8)
+def calendar_for(name):
+    import exchange_calendars as xc
+    return xc.get_calendar(name)
+@app.get('/api/market-clock')
+def market_clock(exchange:str='',symbol:str=''):
+    ex=exchange.upper(); now=pd.Timestamp.now(tz='UTC')
+    if ex in ('CRYPTO','BINANCE','COINBASE','KRAKEN','BITSTAMP','BYBIT','KUCOIN'):return {'state':'continuous','exchange':ex}
+    # BSE calendar is not a substitute for NSE; unsupported calendars fail closed.
+    name={'NASDAQ':'XNAS','NYSE':'XNYS','NYSE ARCA':'XNYS','BSE':'XBOM'}.get(ex)
+    if ex=='NSE':
+        try:
+            import pandas_market_calendars as pmc
+            cal=pmc.get_calendar('NSE'); schedule=cal.schedule(start_date=now.date(),end_date=(now+pd.Timedelta(days=14)).date())
+            for _, row in schedule.iterrows():
+                op,cl=row.market_open,row.market_close
+                if op<=now<cl:return {'state':'open','exchange':ex,'boundary':cl.isoformat(),'start':op.isoformat(),'end':cl.isoformat()}
+                if op>now:return {'state':'closed','exchange':ex,'boundary':op.isoformat(),'start':op.isoformat(),'end':cl.isoformat()}
+        except Exception:pass
+    if not name:return {'state':'unknown','exchange':ex,'reason':'Exchange calendar unavailable; check official trading hours.'}
+    try:
+        cal=calendar_for(name); day=now.normalize().tz_localize(None); sessions=cal.sessions_in_range(day-pd.Timedelta(days=1),day+pd.Timedelta(days=14))
+        for session in sessions:
+            op=cal.session_open(session);cl=cal.session_close(session)
+            if op<=now<cl:return {'state':'open','exchange':ex,'boundary':cl.isoformat(),'start':op.isoformat(),'end':cl.isoformat()}
+            if op>now:return {'state':'closed','exchange':ex,'boundary':op.isoformat(),'start':op.isoformat(),'end':cl.isoformat()}
+    except Exception:pass
+    return {'state':'unknown','exchange':ex,'reason':'Calendar coverage unavailable.'}
+
+# Uses observed pivots, recent candle extremes and moving averages; never invents a nearby level.
+def nearby_plan(rows, a, p, horizon='swing'):
+    if not isinstance(p,(int,float)) or not math.isfinite(p) or p<=0: return {'buy_now':'UNAVAILABLE','sell_now':'UNAVAILABLE','reason':'Quote unavailable'}
+    closed=rows[:-1]; atr=a.get('atr');
+    if len(closed)<25 or not atr or not math.isfinite(atr) or atr<=0:return {'buy_now':'WAIT','sell_now':'REVIEW','reason':'Insufficient completed candles or volatility data'}
+    look={'intraday':36,'swing':20,'month':50,'long':70}.get(horizon,20); recent=closed[-look:]; levels=[]
+    for i in range(2,len(recent)-2):
+        r=recent[i]; neighbors=recent[i-2:i]+recent[i+1:i+3]
+        if r['high']>=max(x['high'] for x in neighbors):levels.append((r['high'],'Confirmed swing high'))
+        if r['low']<=min(x['low'] for x in neighbors):levels.append((r['low'],'Confirmed swing low'))
+    for n in (3,5,10):
+        if len(recent)>=n:
+            levels.extend([(max(r['high'] for r in recent[-n:]),f'{n}-candle high'),(min(r['low'] for r in recent[-n:]),f'{n}-candle low')])
+    for k in ('ema20','ema50'):
+        if a.get(k):levels.append((a[k],k.upper()+' reference'))
+    levels=[(float(v),label) for v,label in levels if math.isfinite(v) and v>0]
+    distance=min(2*atr,p*.12); above=sorted((v,l) for v,l in levels if v>p+max(p*.0001,atr*.02)); below=sorted(((v,l) for v,l in levels if v<p-max(p*.0001,atr*.02)),reverse=True)
+    def level(seq,base):
+        if not seq or abs(seq[0][0]-base)>distance:return None
+        v,l=seq[0];return {'price':v,'basis':l,'distance_pct':100*(v/p-1)}
+    buy=level(above,p); risk=level(below,p); profit=None; rr=None
+    if buy and risk:
+        profit=level([(v,l) for v,l in above if v>buy['price']+atr*.1],buy['price'])
+        if profit:rr=(profit['price']-buy['price'])/(buy['price']-risk['price'])
+    bullish=a.get('trend')=='Bullish' and a.get('rsi',0) is not None and 50<a['rsi']<75
+    last=closed[-1]; previous=closed[-2]; rv=a.get('relative_volume'); confirmed=last['close']>max(r['high'] for r in closed[-6:-1]) and rv is not None and rv>=1.5
+    buy_now='WAIT'; reason='No confirmed local entry with adequate reward relative to risk.'
+    # Current-price assessment requires a confirmed breakout and observed target with >=2R.
+    current_rr=(buy['price']-p)/(p-risk['price']) if buy and risk else None
+    if bullish and confirmed and current_rr is not None and current_rr>=2 and p>=last['close'] and p-last['close']<=atr*.25:
+        buy_now='BUY WATCH';reason='Completed bullish breakout with volume; current quote is close to confirmation and observed upside is at least twice local risk.'
+    elif rr is not None and rr<2:reason='Nearest breakout has less than 2:1 reward-to-risk to the next observed level.'
+    sell_now='REASSESS' if a.get('trend')=='Bearish' or p<a.get('support',0) else 'MONITOR'
+    return {'price':p,'bar':a.get('bar'),'buy_now':buy_now,'sell_now':sell_now,'reason':reason,'sell_reason':'Weak trend or prior support failure; review existing holdings.' if sell_now=='REASSESS' else 'No confirmed broad exit signal; review your own cost basis and risk tolerance.','buy':buy,'risk':risk,'profit':profit or buy,'rr':rr,'current_rr':current_rr,'major':trade_plan(a),'max_distance_pct':distance/p*100,'strategy':'Local breakout / support watch','patterns':a.get('patterns',[])}
+
+class NearbyQuery(Query):
+    horizon:str='swing'
+@app.post('/api/nearby-plan')
+def nearby_endpoint(q:NearbyQuery):
+    intervals={'intraday':'15min','swing':'1h','month':'1day','long':'1week'}
+    if q.horizon not in intervals:raise HTTPException(400,'Invalid trading duration')
+    try:
+        rows,meta=fetch(check_symbol(q.symbol),q.exchange,intervals[q.horizon]);a=timeframe_analysis(rows); quoted=quote(q.symbol,q.exchange)
+        if meta.get('currency') and quoted.get('currency') and meta['currency']!=quoted['currency']:raise ValueError('Quote and chart currency mismatch')
+        d=nearby_plan(rows,a,quoted.get('price'),q.horizon);d.update(interval=intervals[q.horizon],quote_time=quoted.get('datetime'),currency=quoted.get('currency'));return d
+    except Exception:raise HTTPException(400,'Nearby analysis unavailable; check data plan and selected timeframe.')
