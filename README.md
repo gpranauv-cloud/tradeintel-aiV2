@@ -1,3 +1,12 @@
+# TradeIntel AI V7.2
+
+Replace app.py, index.html, requirements.txt and README.md together in the existing Railway-connected repository. Back up the volume first. No new secrets. /version returns 7.2.0.
+
+New: provider symbol search (450ms debounce, one-hour server cache), local price levels and current-price assessments, horizon selector (15min/hourly/daily/weekly), prefilled custom alerts, scheduled regular-session countdown in IST. NASDAQ/NYSE use exchange-calendars, NSE uses pandas-market-calendars; unknown calendar states are explicit. Calendar schedules are not live halt or extended-hours feeds. Search and extra candle requests use Twelve Data credits; availability depends on plan. No OpenAI calls for these features. The nearby assessment is technical only, not a personalized holding recommendation. Major breakout remains separate. The new rules are not included in the existing backtester or automated smart signals. Browser push registration issue remains unresolved.
+
+Local checks: Python/JS syntax, synthetic near-level rules, NASDAQ calendar and crypto/unknown states; Chromium with mocked fetch at widths 320/390/1280, all eight tabs, search selection and no horizontal document overflow. Live provider, NSE calendar dependency and real iPhone tests pending.
+
+## Previous documentation
 # V7.1 UI parity update
 
 Replace app.py, index.html and README.md together if V7 is already installed; the complete eight-file release is also included. No new variables or database migrations. `/version` returns `7.1.0`. Back up the Railway volume first. Mobile navigation is fixed at the bottom and scrolls horizontally to Discover, Backtest and Settings. News cards require structured research; older reports remain available in an expandable section. Existing research may be cached until the configured interval expires. The news prompt clarifies unspecified exchange and requests plain field labels. Browser tests used mocked API responses at 320, 390 and 1280 pixels; native Safari, real API calls and push delivery are not verified. This update does not repair push registration or change trade rules.
