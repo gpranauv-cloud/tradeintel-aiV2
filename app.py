@@ -17,9 +17,9 @@ from fastapi import Request
 from fastapi.responses import RedirectResponse, JSONResponse, Response
 from urllib.parse import parse_qs
 COOKIE = 'tradeintel_session'
-RELEASE = '7.3.0'
+RELEASE = '7.5.0'
 PUBLIC = {'/version','/login','/sw.js','/manifest.json','/icon.svg','/app-icon/192.png','/app-icon/512.png'}
-LOGIN_HTML = """<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>TradeIntel AI · Sign in</title><link rel="manifest" href="/manifest.json"><link rel="apple-touch-icon" href="/app-icon/192.png"><style> *{box-sizing:border-box}body{margin:0;min-height:100dvh;display:grid;place-items:center;background:radial-gradient(ellipse at top left,#392b65,transparent 70%),#0c1423;color:#eaf0ff;font:16px system-ui;padding:24px}main{width:min(100%,420px);padding:30px;border:1px solid #485578;border-radius:24px;background:#172237;box-shadow:0 20px 80px #0005}img{width:68px;border-radius:18px}h1{letter-spacing:-1px;margin:12px 0}h1 span{color:#73e5b6}p{color:#aebbd0;line-height:1.5}label{display:block;margin:16px 0 6px}input:not([type=checkbox]){width:100%;padding:14px;border:1px solid #536180;background:#101a2a;color:white;border-radius:10px;font:inherit}button{width:100%;padding:15px;border:0;border-radius:10px;background:#7760d5;color:white;font:600 16px system-ui;margin-top:20px}small{color:#aebbd0}.error{color:#ff9ab0}</style></head><body><main><img src="/app-icon/192.png" alt=""><h1>TradeIntel <span>AI</span></h1><small>MARKET TERMINAL / V7.3</small><h2>Welcome back</h2><p>Sign in to your private trading dashboard.</p>ERROR_PLACEHOLDER<form method="post" action="/login"><label for="user">Username</label><input id="user" name="username" value="trader" autocomplete="username" required><label for="pass">Password</label><input id="pass" name="password" type="password" autocomplete="current-password" required><label><input type="checkbox" name="remember" value="yes" checked> Keep me signed in</label><button type="submit">Sign in</button></form><p><small>Private access · HTTPS session</small></p></main></body></html>"""
+LOGIN_HTML = """<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>TradeIntel AI · Sign in</title><link rel="manifest" href="/manifest.json"><link rel="apple-touch-icon" href="/app-icon/192.png"><style> *{box-sizing:border-box}body{margin:0;min-height:100dvh;display:grid;place-items:center;background:radial-gradient(ellipse at top left,#392b65,transparent 70%),#0c1423;color:#eaf0ff;font:16px system-ui;padding:24px}main{width:min(100%,420px);padding:30px;border:1px solid #485578;border-radius:24px;background:#172237;box-shadow:0 20px 80px #0005}img{width:68px;border-radius:18px}h1{letter-spacing:-1px;margin:12px 0}h1 span{color:#73e5b6}p{color:#aebbd0;line-height:1.5}label{display:block;margin:16px 0 6px}input:not([type=checkbox]){width:100%;padding:14px;border:1px solid #536180;background:#101a2a;color:white;border-radius:10px;font:inherit}button{width:100%;padding:15px;border:0;border-radius:10px;background:#7760d5;color:white;font:600 16px system-ui;margin-top:20px}small{color:#aebbd0}.error{color:#ff9ab0}</style></head><body><main><img src="/app-icon/192.png" alt=""><h1>TradeIntel <span>AI</span></h1><small>MARKET TERMINAL / V7.5</small><h2>Welcome back</h2><p>Sign in to your private trading dashboard.</p>ERROR_PLACEHOLDER<form method="post" action="/login"><label for="user">Username</label><input id="user" name="username" value="trader" autocomplete="username" required><label for="pass">Password</label><input id="pass" name="password" type="password" autocomplete="current-password" required><label><input type="checkbox" name="remember" value="yes" checked> Keep me signed in</label><button type="submit">Sign in</button></form><p><small>Private access · HTTPS session</small></p></main></body></html>"""
 def password_tag():
     return hashlib.sha256(('tradeintel-password:'+os.getenv('APP_PASSWORD','')).encode()).hexdigest()
 def token_hash(token):return hashlib.sha256(token.encode()).hexdigest()
@@ -353,14 +353,14 @@ def quote(s,exchange=''):
     
     p={'symbol':s,'apikey':key}
     if exchange:p['exchange']=exchange
-    j=arm.get('quote',p)
+    j=finn.get('quote',s,exchange) if eligible(s,exchange) and finn.configured() else arm.get('quote',p)
     if 'close' not in j:raise ValueError('Quote unavailable on your data plan')
     def num(k):
         try:
             v=float(j[k]);return v if math.isfinite(v) else None
         except (KeyError,ValueError,TypeError):return None
     result={k:j.get(k) for k in ('name','symbol','exchange','currency','datetime','timestamp','is_market_open')}
-    result.update(cache_stale=bool(j.get('_arm_stale')),price=num('close'),change=num('change'),percent_change=num('percent_change'),received_at=time.strftime('%Y-%m-%d %H:%M:%S UTC',time.gmtime(j.get('_arm_received',time.time()))))
+    result.update(provider=j.get('_provider','Twelve Data'),cache_stale=bool(j.get('_arm_stale')) or (j.get('_provider')=='Finnhub' and arm.market(s,exchange)=='open' and time.time()-j['timestamp']>900),price=num('close'),change=num('change'),percent_change=num('percent_change'),received_at=time.strftime('%Y-%m-%d %H:%M:%S UTC',time.gmtime(j.get('_arm_received',time.time()))))
     return result
 
 @app.post('/api/quote')
@@ -518,6 +518,7 @@ init_previous=init
 def init():
     init_previous()
     arm.init()
+    finn.init()
     with db() as c:
         c.execute('CREATE TABLE IF NOT EXISTS price_alerts(id INTEGER PRIMARY KEY, symbol TEXT NOT NULL, exchange TEXT NOT NULL, direction TEXT NOT NULL, target REAL NOT NULL, purpose TEXT NOT NULL, repeat INTEGER NOT NULL, enabled INTEGER NOT NULL DEFAULT 1, last_price REAL, last_quote TEXT, checked TEXT, error TEXT, fired INTEGER NOT NULL DEFAULT 0)')
 
@@ -565,12 +566,14 @@ def delete_alert(id:int):
     return {'ok':True}
 
 def evaluate_price_alert(a, q):
-    p=q.get('price');stamp=str(q.get('timestamp') or q.get('datetime') or '')
+    p=q.get('price');raw_stamp=str(q.get('timestamp') or q.get('datetime') or ''); provider=q.get('provider','Twelve Data');stamp=provider+'|'+raw_stamp if raw_stamp else ''
+    if q.get('cache_stale'):raise ValueError('Stale quote; alert paused')
     if p is None or not math.isfinite(p) or p<=0 or not stamp:raise ValueError('Quote price or provider timestamp unavailable')
     if stamp==a['last_quote']:return None
     # Ignore out-of-order provider quotes, where timestamps are comparable.
-    if a['last_quote'] and stamp<a['last_quote']:return None
-    prev=a['last_price'];above=a['direction']=='above';target=a['target']
+    same_provider=bool(a['last_quote'] and a['last_quote'].startswith(provider+'|'))
+    if same_provider and stamp<a['last_quote']:return None
+    prev=a['last_price'] if same_provider else None;above=a['direction']=='above';target=a['target']
     # First observation establishes a baseline; actual crossing required.
     hit=prev is not None and ((prev<target<=p) if above else (prev>target>=p))
     with db() as c:
@@ -745,25 +748,41 @@ def nearby_endpoint(q:NearbyQuery):
         rows,meta=fetch(check_symbol(q.symbol),q.exchange,intervals[q.horizon]);a=timeframe_analysis(rows); quoted=quote(q.symbol,q.exchange)
         if meta.get('currency') and quoted.get('currency') and meta['currency']!=quoted['currency']:raise ValueError('Quote and chart currency mismatch')
         if quoted.get('cache_stale'):raise ValueError('Fresh quote unavailable; nearby plan paused')
-        d=nearby_plan(rows,a,quoted.get('price'),q.horizon);d.update(interval=intervals[q.horizon],quote_time=quoted.get('datetime'),currency=quoted.get('currency'));return d
+        d=nearby_plan(rows,a,quoted.get('price'),q.horizon);from visual import roadmap;d['roadmap']=roadmap(rows,a,quoted.get('price'),q.horizon);d.update(interval=intervals[q.horizon],quote_time=quoted.get('datetime'),currency=quoted.get('currency'));return d
     except ValueError as e:raise HTTPException(400,str(e))
     except Exception:raise HTTPException(400,'Nearby analysis unavailable; check data plan and selected timeframe.')
 
-# V7.3 centralized market data resource manager
+# V7.4 centralized market data resource manager
 from arm import Gateway, source as arm_source
 arm=Gateway(DB,market_clock)
+from finnhub_provider import Finnhub, eligible
+finn=Finnhub(arm)
 class ResourceConfig(BaseModel):
     mode:str='development'; budget:int=Field(default=0,ge=0,le=750); minute:int=Field(default=7,ge=1,le=7)
     scan:bool=False; alerts:bool=False; discover:bool=False; closed:bool=True
 @app.get('/api/resources')
-def resources():return arm.summary()
+def resources():return {**arm.summary(),'finnhub':finn.summary()}
 @app.post('/api/resources')
 def resource_settings(q:ResourceConfig):
     try:return arm.save(q.model_dump())
     except ValueError as e:raise HTTPException(400,str(e))
 @app.middleware('http')
 async def arm_attribution(request:Request,call_next):
-    paths={'/api/quote':'quote','/api/trade-plan':'chart','/api/analyze':'analysis','/api/nearby-plan':'nearby','/api/backtest':'backtest','/api/research':'research','/api/symbol-search':'search'}
+    paths={'/api/quote':'quote','/api/trade-plan':'chart','/api/analyze':'analysis','/api/nearby-plan':'nearby','/api/backtest':'backtest','/api/research':'research','/api/symbol-search':'search','/api/company-news':'company-news'}
     token=arm_source.set('startup' if request.headers.get('X-TradeIntel-Startup')=='1' else paths.get(request.url.path,'manual'))
     try:return await call_next(request)
     finally:arm_source.reset(token)
+
+class FinnConfig(BaseModel):
+    enabled:bool=True; budget:int=Field(default=300,ge=0,le=3000); minute:int=Field(default=30,ge=1,le=50)
+@app.post('/api/providers/finnhub')
+def save_finn(q:FinnConfig):
+    finn.save(q.enabled,q.budget,q.minute);return finn.summary()
+@app.get('/api/company-news')
+def company_news_cached(symbol:str,exchange:str=''):
+    try:return finn.cached_news(check_symbol(symbol),exchange)
+    except ValueError as e:raise HTTPException(400,str(e))
+@app.post('/api/company-news')
+def company_news(q:Query):
+    try:return finn.get('company-news',check_symbol(q.symbol),q.exchange)
+    except ValueError as e:raise HTTPException(400,str(e))
