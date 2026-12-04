@@ -102,3 +102,23 @@ Run `python -m unittest test_arm test_finnhub test_visual test_simulator -v`. Te
 ## V7.8.0 — Live Market Edition, phase 1
 
 Upgrade together: app.py, index.html, live_stream.py, requirements.txt, Dockerfile, README.md, test_live_stream.py. Existing SQLite data is unchanged. One Railway replica/worker only. Existing FINNHUB_API_KEY remains server-side. Select a supported US exchange explicitly (e.g. LAES / NASDAQ), enable Finnhub and choose Manual, Economy or Active mode. The live price panel opens an authenticated SSE connection to the app, which shares one upstream Finnhub WebSocket. Development mode, provider disable and provider cooldown block streaming. No per-tick REST calls; initial historical/quote requests still use their existing budgets. The stream is foreground-only, pauses when the page is hidden, and may receive delayed or sparse trades depending on entitlement. The separate historical quote and analysis are unchanged. Price status is receiving, awaiting, stale (>30 seconds), reconnecting, or disabled; a stale trade is not a live price. No new strategy, simulator execution, portfolio valuation, alerts or candle aggregation is connected to the stream in phase 1. No claims of consolidated exchange coverage or exact TradingView parity. Test actual market feed on deployment; no API key required for offline tests. Do not share API keys in chat. Run python -m unittest discover -q. Roll back all changed files together if necessary; no migration needed.
+
+## V7.8.1 — Live candlesticks (Phase 2A)
+
+Upgrade from V7.8.0: replace app.py, index.html, live_stream.py, Dockerfile,
+requirements.txt and README.md; add live_candles.py and test_live_candles.py.
+The requirements include the FastAPI/Starlette dependency hotfix.
+
+Select a US ticker with explicit exchange, then open Charts. The new live panel
+uses the existing selected-stock SSE connection, showing observed Finnhub OHLC
+and feed-specific volume in 1m, 5m, 15m, 30m and 1h buckets. All ticks accepted
+by the upstream engine are aggregated server-side, not sampled from browser
+updates. Switching live intervals uses the same received series. Up to 120
+buckets per interval are held in memory; no new REST calls or migrations.
+Missing buckets are not fabricated. Initial/reconnected buckets can be partial;
+observed trade condition filtering and consolidated volume are not guaranteed.
+Series reset on disconnect, last subscription release or disabling the stream;
+no historical backfill. Historical analysis and existing chart remain separate.
+The browser must remain visible and streaming enabled. No changes to alerts,
+portfolio, Discover or simulator execution in this subrelease. Live entitlement
+and deployment must be verified with a real account during market hours.
