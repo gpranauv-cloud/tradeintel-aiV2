@@ -1,3 +1,11 @@
+# V7.7 — Personalised Workspace Edition
+
+Upgrade from V7.6.1: replace `index.html`, `app.py`, and `README.md` in one commit. Existing SQLite database, simulator and provider settings remain unchanged. Verify `/version` returns `7.7.0`. No new dependencies or Railway variables. Back up the persistent volume first.
+
+Settings > Appearance includes twelve palettes, instant preview, Comfortable/Cozy/Compact density, Glass/Solid card styles, 6–28 px rounded corners, optional mini charts and animation preferences. Apply saves to browser localStorage; reset restores Aurora Dark, Comfortable, Glass, 16 px and enabled mini charts/animations. Preferences are device-local, not synchronized. Header Theme opens Appearance instead of the old light/dark switch; palettes use a dark base. Trading colours stay semantic. Appearance preview uses explicitly marked examples, while Overview summaries use saved database records and already retrieved daily candles. No additional external provider calls are needed for these summaries. Existing settings groups remain, including AI mode and daily cap; monitoring intervals still use Railway environment variables. Simulator strategy version stays 7.6.0.
+
+Testing: 37 existing automated backend tests; offline Chromium document rendering and interaction tests with mock API responses and simulated localStorage. Normal browser URL navigation was blocked in this environment, so real browser reload persistence, live data, deployment and physical mobile devices need verification.
+
 # V7.6.1 — Full-width workspace patch
 
 Desktop content now starts immediately after the fixed 190px navigation and fills the remaining viewport. Responsive multi-column layouts preserve existing controls, data, and simulator logic. Mobile retains the V7.6 layout. Replace index.html and app.py from this package; no database migration or variable changes are needed. Simulator strategy version remains 7.6.0 intentionally.
@@ -72,7 +80,7 @@ The existing nearby-plan endpoint now includes a roadmap calculated from the sam
 
 # V7.6 — Premium Dashboard & Autonomous Simulator
 
-Cumulative upgrade from V7.5. Keep the existing Railway service, environment variables, `/data` volume and SQLite database. Back up the volume before upgrading. Upload every release file in a single Git commit; do not deploy an intermediate commit with missing Python modules. Docker copies `simulator.py` as well as the existing application modules. Verify `/version` returns `7.6.0`.
+Cumulative upgrade from V7.5. Keep the existing Railway service, environment variables, `/data` volume and SQLite database. Back up the volume before upgrading. Upload every release file in a single Git commit; do not deploy an intermediate commit with missing Python modules. Docker copies `simulator.py` as well as the existing application modules. For the V7.7 release, verify `/version` returns `7.7.0`.
 
 ## Simulator
 
@@ -90,3 +98,7 @@ Original nine tabs remain in order; Simulator appended. Responsive desktop sideb
 ## Validation and limitations
 
 Run `python -m unittest test_arm test_finnhub test_visual test_simulator -v`. Tests use temporary databases and mocked/synthetic observations; no provider keys or live credits required. Live provider entitlements, actual price freshness, Railway Docker deployment and real iPhone Safari need verification. Only one Railway replica is supported for automatic workers. This is a development-grade paper trading simulator, not a broker, proven investment strategy, production order-management system, or full historical simulation of its paper-trading rules. Provider data storage must comply with applicable subscription terms. All tables are created on startup without replacing existing application tables.
+
+## V7.8.0 — Live Market Edition, phase 1
+
+Upgrade together: app.py, index.html, live_stream.py, requirements.txt, Dockerfile, README.md, test_live_stream.py. Existing SQLite data is unchanged. One Railway replica/worker only. Existing FINNHUB_API_KEY remains server-side. Select a supported US exchange explicitly (e.g. LAES / NASDAQ), enable Finnhub and choose Manual, Economy or Active mode. The live price panel opens an authenticated SSE connection to the app, which shares one upstream Finnhub WebSocket. Development mode, provider disable and provider cooldown block streaming. No per-tick REST calls; initial historical/quote requests still use their existing budgets. The stream is foreground-only, pauses when the page is hidden, and may receive delayed or sparse trades depending on entitlement. The separate historical quote and analysis are unchanged. Price status is receiving, awaiting, stale (>30 seconds), reconnecting, or disabled; a stale trade is not a live price. No new strategy, simulator execution, portfolio valuation, alerts or candle aggregation is connected to the stream in phase 1. No claims of consolidated exchange coverage or exact TradingView parity. Test actual market feed on deployment; no API key required for offline tests. Do not share API keys in chat. Run python -m unittest discover -q. Roll back all changed files together if necessary; no migration needed.
