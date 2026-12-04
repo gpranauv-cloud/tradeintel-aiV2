@@ -17,9 +17,9 @@ from fastapi import Request
 from fastapi.responses import RedirectResponse, JSONResponse, Response
 from urllib.parse import parse_qs
 COOKIE = 'tradeintel_session'
-RELEASE = '7.6.1'
+RELEASE = '7.8.0'
 PUBLIC = {'/version','/login','/sw.js','/manifest.json','/icon.svg','/app-icon/192.png','/app-icon/512.png'}
-LOGIN_HTML = """<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>TradeIntel AI · Sign in</title><link rel="manifest" href="/manifest.json"><link rel="apple-touch-icon" href="/app-icon/192.png"><style> *{box-sizing:border-box}body{margin:0;min-height:100dvh;display:grid;place-items:center;background:radial-gradient(ellipse at top left,#392b65,transparent 70%),#0c1423;color:#eaf0ff;font:16px system-ui;padding:24px}main{width:min(100%,420px);padding:30px;border:1px solid #485578;border-radius:24px;background:#172237;box-shadow:0 20px 80px #0005}img{width:68px;border-radius:18px}h1{letter-spacing:-1px;margin:12px 0}h1 span{color:#73e5b6}p{color:#aebbd0;line-height:1.5}label{display:block;margin:16px 0 6px}input:not([type=checkbox]){width:100%;padding:14px;border:1px solid #536180;background:#101a2a;color:white;border-radius:10px;font:inherit}button{width:100%;padding:15px;border:0;border-radius:10px;background:#7760d5;color:white;font:600 16px system-ui;margin-top:20px}small{color:#aebbd0}.error{color:#ff9ab0}</style></head><body><main><img src="/app-icon/192.png" alt=""><h1>TradeIntel <span>AI</span></h1><small>MARKET TERMINAL / V7.6.1</small><h2>Welcome back</h2><p>Sign in to your private trading dashboard.</p>ERROR_PLACEHOLDER<form method="post" action="/login"><label for="user">Username</label><input id="user" name="username" value="trader" autocomplete="username" required><label for="pass">Password</label><input id="pass" name="password" type="password" autocomplete="current-password" required><label><input type="checkbox" name="remember" value="yes" checked> Keep me signed in</label><button type="submit">Sign in</button></form><p><small>Private access · HTTPS session</small></p></main></body></html>"""
+LOGIN_HTML = """<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>TradeIntel AI · Sign in</title><link rel="manifest" href="/manifest.json"><link rel="apple-touch-icon" href="/app-icon/192.png"><style> *{box-sizing:border-box}body{margin:0;min-height:100dvh;display:grid;place-items:center;background:radial-gradient(ellipse at top left,#392b65,transparent 70%),#0c1423;color:#eaf0ff;font:16px system-ui;padding:24px}main{width:min(100%,420px);padding:30px;border:1px solid #485578;border-radius:24px;background:#172237;box-shadow:0 20px 80px #0005}img{width:68px;border-radius:18px}h1{letter-spacing:-1px;margin:12px 0}h1 span{color:#73e5b6}p{color:#aebbd0;line-height:1.5}label{display:block;margin:16px 0 6px}input:not([type=checkbox]){width:100%;padding:14px;border:1px solid #536180;background:#101a2a;color:white;border-radius:10px;font:inherit}button{width:100%;padding:15px;border:0;border-radius:10px;background:#7760d5;color:white;font:600 16px system-ui;margin-top:20px}small{color:#aebbd0}.error{color:#ff9ab0}</style></head><body><main><img src="/app-icon/192.png" alt=""><h1>TradeIntel <span>AI</span></h1><small>MARKET TERMINAL / V7.8.0</small><h2>Welcome back</h2><p>Sign in to your private trading dashboard.</p>ERROR_PLACEHOLDER<form method="post" action="/login"><label for="user">Username</label><input id="user" name="username" value="trader" autocomplete="username" required><label for="pass">Password</label><input id="pass" name="password" type="password" autocomplete="current-password" required><label><input type="checkbox" name="remember" value="yes" checked> Keep me signed in</label><button type="submit">Sign in</button></form><p><small>Private access · HTTPS session</small></p></main></body></html>"""
 def password_tag():
     return hashlib.sha256(('tradeintel-password:'+os.getenv('APP_PASSWORD','')).encode()).hexdigest()
 def token_hash(token):return hashlib.sha256(token.encode()).hexdigest()
@@ -208,7 +208,7 @@ def worker():
         stop_event.wait(max(300,int(os.getenv('SCAN_SECONDS','3600'))))
 @asynccontextmanager
 async def lifespan(app):
-    Path(DB).parent.mkdir(parents=True,exist_ok=True); init(); simulator.init(); stop_event.clear(); threading.Thread(target=sim_worker,daemon=True).start(); t=threading.Thread(target=worker,daemon=True); t.start(); threading.Thread(target=price_worker,daemon=True).start(); yield; stop_event.set()
+    Path(DB).parent.mkdir(parents=True,exist_ok=True); init(); simulator.init(); stop_event.clear(); threading.Thread(target=sim_worker,daemon=True).start(); t=threading.Thread(target=worker,daemon=True); t.start(); threading.Thread(target=price_worker,daemon=True).start(); yield; stop_event.set(); live_stream.shutdown()
 app=FastAPI(lifespan=lifespan,docs_url=None,redoc_url=None,openapi_url=None)
 @app.middleware('http')
 async def session_guard(request:Request,call_next):
@@ -854,3 +854,41 @@ def sim_worker():
         except Exception:logging.exception('Simulator cycle failed')
         finally:arm_source.reset(token)
         stop_event.wait(10)
+
+# V7.8 phase 1: authenticated foreground streaming, independent of REST budgets.
+import asyncio
+from fastapi.responses import StreamingResponse
+from live_stream import LiveStream
+
+def live_allowed():
+    return arm.config()['mode']!='development' and finn.configured() and finn.summary()['paused_until']<=time.time()
+
+live_stream=LiveStream(live_allowed)
+
+@app.get('/api/live/status')
+def live_status():
+    return live_stream.snapshot('') | {'enabled':live_allowed()}
+
+@app.get('/api/live/quotes')
+async def live_quotes(request:Request,symbol:str,exchange:str):
+    symbol=check_symbol(symbol)
+    if not eligible(symbol,exchange):raise HTTPException(400,'Select an explicit supported US exchange')
+    if not live_allowed():raise HTTPException(409,'Streaming disabled by provider or operating mode')
+    async def events():
+        acquired=False;last=None;checked=0
+        try:
+            live_stream.acquire(symbol,exchange);acquired=True
+            while not await request.is_disconnected():
+                now=time.monotonic()
+                if now-checked>=5:
+                    if not await asyncio.to_thread(valid_session,request):break
+                    checked=now
+                d=live_stream.snapshot(symbol); encoded=json.dumps(d,separators=(',',':'))
+                if encoded!=last:yield 'data: '+encoded+'\n\n';last=encoded
+                else:yield ': heartbeat\n\n'
+                await asyncio.sleep(.5)
+        except ValueError:
+            yield 'data: '+json.dumps({'state':'capacity','tick':None})+'\n\n'
+        finally:
+            if acquired:live_stream.release(symbol)
+    return StreamingResponse(events(),media_type='text/event-stream',headers={'X-Accel-Buffering':'no','Cache-Control':'no-store'})
