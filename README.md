@@ -122,3 +122,62 @@ no historical backfill. Historical analysis and existing chart remain separate.
 The browser must remain visible and streaming enabled. No changes to alerts,
 portfolio, Discover or simulator execution in this subrelease. Live entitlement
 and deployment must be verified with a real account during market hours.
+
+## V7.8.1.1 — Streaming Reliability Edition
+
+Upgrade from V7.8.1 in one commit: replace `app.py`, `index.html`,
+`live_stream.py`, `live_candles.py`, `README.md`, `test_live_stream.py` and
+`test_live_candles.py`; add `test_stream_reliability.py`. No new dependencies,
+Railway variables, database migrations, providers or OpenAI calls. Retain the
+V7.8.1 pinned FastAPI/Starlette requirements and existing Dockerfile. Single
+Railway replica/worker only. Keep the old release as rollback; replace these
+files with their V7.8.1 counterparts and remove the new test to roll back.
+
+Observed trade candles are now retained in memory across subscription release,
+policy pauses and upstream disconnects. Cache is bounded to 32 symbols, 120
+buckets per symbol per interval, with candles older than 24 hours hidden.
+Process restarts clear this cache. Delayed valid trades up to 24 hours old may
+update observed candles; event-time ordering preserves open/close and prevents
+older events from overwriting the latest quote. A cached price does not become
+live again until a new eligible event arrives after resubscription/reconnection;
+30 seconds remains the displayed freshness threshold. Invalid volume is counted
+and replaced with zero. No complete exchange-volume or deduplication guarantee:
+Finnhub messages do not provide a universally unique trade ID in this adapter.
+Historical analysis is unchanged; no missing bars are fabricated. Long gaps are
+visually compressed in the observed chart. Background subscriptions, unified
+historical/live chart and historical backfill are deferred to later releases.
+
+Resources > Live stream shows selected-symbol subscription send status (not an
+acknowledgement), raw/accepted/rejected events, rejection reasons, delayed and
+out-of-order counts, invalid volume, last trade time/delivery delay, connection
+message count, malformed/unmatched events, reconnects, last upstream message,
+and last sanitized provider/connection error. Counts are process-local and reset
+when a cache record is evicted or the server restarts. No full raw messages or
+credentials are stored. `/api/live/status?symbol=LAES` provides a read-only
+snapshot without opening a second WebSocket; authentication remains required.
+
+### Acceptance test during regular US trading hours
+
+1. Deploy and confirm `/version` or header reports 7.8.1.1. Keep Finnhub enabled
+   and use Manual, Economy or Active mode. Do not open a separate upstream
+   WebSocket with the same key.
+2. Select NVDA/NASDAQ and observe 1-minute candles and Resources diagnostics for
+   several minutes. Verify raw counts increase, accepted trades produce candles,
+   and no unexpected rejection reasons appear.
+3. Repeat for LAES, SLNH, SOFI and AAPL; compare trade timestamps with another
+   source, keeping feed coverage differences in mind. Zero raw trades with a
+   sent subscription does not prove an entitlement issue; check provider error,
+   last message and active market status. Raw positive/rejected positive points
+   to validation. Raw positive/accepted positive with absent chart indicates
+   chart pipeline or an old/evicted bucket.
+4. Switch back to an earlier stock and check cached candles remain. Pause/resume
+   and briefly interrupt network; verify cached candles persist, last known price
+   is not presented as live while reconnecting, and new events resume updates.
+5. Check Railway logs and resource graphs; verify no unexpected REST credit
+   increases. Repeat on iPhone. No live account tests were run for this package.
+
+Offline tests: `python -m unittest discover -v` (57 tests including mocked
+reconnection and delayed/out-of-order trades). Also run `python -m py_compile
+*.py`; JavaScript syntax can be checked by extracting inline scripts and running
+`node --check` on them. These tests do not establish real feed coverage or
+production reliability. No live trading, alerts, portfolio or simulator changes.
