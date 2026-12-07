@@ -149,7 +149,7 @@ class DataEngine:
         return {**snaps[chosen],'provider':chosen,'feed':'IEX' if chosen=='Alpaca' else 'Finnhub trade feed','provider_states':{n:v['state'] for n,v in snaps.items()}}
     def history(self,symbol,exchange,interval):
         """Explicit opt-in for manual analysis only. IEX bars stay separate from other feeds."""
-        tf={'15min':'15Min','1h':'1Hour','1day':'1Day','1week':'1Week','1month':'1Month'}[interval]
+        tf={'1min':'1Min','5min':'5Min','15min':'15Min','30min':'30Min','1h':'1Hour','4h':'4Hour','1day':'1Day','1week':'1Week','1month':'1Month'}[interval]
         if not eligible(symbol,exchange) or not self.alpaca_allowed():raise Blocked('Alpaca historical access disabled')
         key=f'{exchange}:{symbol}:{tf}:iex';now=time.time();cfg=self.config()
         with self.history_lock:
@@ -166,7 +166,7 @@ class DataEngine:
                 rid=c.execute("INSERT INTO alpaca_usage VALUES(?, 'reserved')",(now,)).lastrowid
             result='failed'
             try:
-                days={'15min':30,'1h':90,'1day':500,'1week':2200,'1month':4000}[interval]
+                days={'1min':7,'5min':14,'15min':30,'30min':60,'1h':90,'4h':180,'1day':500,'1week':2200,'1month':4000}[interval]
                 r=self.http('https://data.alpaca.markets/v2/stocks/'+quote(symbol,safe='')+'/bars',headers={'APCA-API-KEY-ID':os.getenv('ALPACA_API_KEY'),'APCA-API-SECRET-KEY':os.getenv('ALPACA_API_SECRET')},params={'feed':'iex','timeframe':tf,'start':(datetime.now(timezone.utc)-timedelta(days=days)).isoformat(),'limit':250,'sort':'desc','adjustment':'split'},timeout=15)
                 if r.status_code==429:result='429'
                 r.raise_for_status();rows=[]
@@ -177,7 +177,7 @@ class DataEngine:
                     rows.append(dict(time=t.isoformat(),**values))
                 rows.sort(key=lambda b:b['time'])
                 if len(rows)<2:raise ValueError('Insufficient bars')
-                data=[rows,dict(symbol=symbol,exchange=exchange,currency='USD',provider='Alpaca',feed='IEX',timezone='UTC')]
+                data=[rows,dict(symbol=symbol,exchange=exchange,currency='USD',provider='Alpaca',feed='IEX',timezone='UTC',chart_received_at=now)]
                 with closing(self.arm.db()) as c,c:
                     c.execute('INSERT OR REPLACE INTO alpaca_cache VALUES(?,?,?)',(key,now,json.dumps(data)));c.execute('DELETE FROM alpaca_cache WHERE key IN (SELECT key FROM alpaca_cache ORDER BY stamp DESC LIMIT -1 OFFSET 128)')
                 result='success';return data
