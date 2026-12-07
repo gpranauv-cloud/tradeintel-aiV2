@@ -251,3 +251,84 @@ No live quote routing to background jobs, persistent candle history, gap recover
 consolidated candles, native minute-bar stream, bid/ask fills, or Indian feed
 integration is introduced here. Provider selection is not automatically ranked
 from evaluation results. No paid plans or new subscriptions were purchased.
+
+## V7.8.1.3 — Professional Charting Edition
+
+Upgrade from V7.8.1.2. The Charts tab follows the approved professional workspace:
+price/source header, OHLC cards, compact timeframe and indicator toolbars, one
+continuous chart, manual drawing controls, data health and existing analysis
+and price roadmap below. Existing desktop sidebar, mobile bottom navigation,
+appearance palettes and Bull & Bear animation are retained.
+
+### Deployment
+
+Replace `app.py`, `arm.py`, `data_engine.py`, `index.html`, `Dockerfile` and
+`README.md`. Add `charting.py`, `pro-chart.js`, `native-chart.js`,
+`test_charting.py`, `test_pro_chart.js`, and optional `browser_chart_smoke.py`.
+Upload all 12 files in one commit. Keep `requirements.txt`, the Railway variables,
+SQLite volume and all other modules unchanged. Dockerfile changes are required.
+No new database tables or subscriptions are introduced. Verify `/version` reports
+`7.8.1.3` after the deploy. Use a previous known-good release/commit for rollback.
+
+### Renderers
+
+The Docker build attempts to install the pinned `lightweight-charts@5.0.8`
+package using an isolated Node asset stage; the production Python container
+serves its JS, license and NOTICE locally. The authenticated browser does not
+load third-party scripts directly. If npm is unreachable or assets cannot be
+copied, the build deliberately retains a first-party Canvas renderer (with a
+visible native-renderer label). The Canvas implementation supports drag/pinch,
+wheel zoom, crosshair, overlays, drawing and responsive expanded view. It is
+not TradingView software. If professional rendering fails, legacy charts remain
+available. TradingView Lightweight Charts™ is Apache 2.0 licensed;
+Copyright (c) 2025 TradingView, Inc. https://www.tradingview.com/.
+
+### Chart and market data
+
+- Historical frames: 1m, 5m, 15m, 30m, 1H, 4H, 1D, 1W, 1M and 1Y (provider
+  entitlement and adequate data required; Alpaca history does not support 1Y
+  in this application). Historical time is canonicalised from exchange/provider
+  timezone; unknown naive intraday timestamps are excluded from the new renderer.
+- Live observed candlesticks: 1m through 1H. The 4H, daily, weekly, monthly and
+  yearly views remain historical; a live price can still appear in the header.
+- Historical source defaults to Twelve Data; select Alpaca IEX if enabled in
+  Resources and historical evaluation is permitted. Existing technical analysis,
+  entry/exit levels, simulator, backtest, alerts and portfolio continue to use
+  existing data routes. Indicator values on the professional chart are computed
+  independently per displayed source segment; overlays from technical analysis
+  are labelled separately. EMA 9/21, optional EMA 50/200, volume, RSI and MACD
+  histogram, support/resistance and entry/exit/target overlays are available.
+- Select the shared live preference in Charts or Resources. Alpaca remains
+  opt-in; settings preserve existing budgets and fallback policy. No brokerage
+  orders or new background subscriptions are created. The chart reuses the
+  existing SSE feed; incoming changes use incremental series updates unless
+  history, source or an older bar changes, when the affected series is replaced.
+- Historical bars and live observed candles remain **distinct, non-overlapping
+  series** even when displayed together. When an observed bar overlaps a
+  potentially forming historical bar at the same timestamp, omit the provisional
+  historical bar rather than combining OHLC or volume. Other overlapping
+  observations are excluded from display. Price line and source labels expose
+  live observed quotes independently. Provider-specific volume is not consolidated
+  volume, and incomplete or delayed trade data is possible. Missing intervals
+  are not invented; chart logical spacing may compress gaps. Reload history is
+  manual and respects existing caches, quotas and provider entitlements; no
+  automatic gap repair or permanent live candle persistence is implemented.
+- Desktop and mobile drawing levels/trendlines are session-only, reset on
+  symbol/timeframe/history-source changes. Expand uses an in-page overlay.
+  Candle countdown is shown for a fresh observed forming bar only. VWAP and
+  Bollinger Bands are deferred. Native fallback and actual LWC can differ in
+  rendering and gestures. Existing background monitoring behavior is unchanged.
+
+### Validation
+
+77 Python unit tests (`python -m unittest discover -q`), including nine new
+chart timestamp/validation tests; 11 JavaScript chart-core tests
+(`node test_pro_chart.js`); Python compilation and JS syntax passed locally.
+Offline Chromium integration smoke (`python browser_chart_smoke.py`, optional
+Playwright and `/usr/bin/chromium`) uses synthetic HTTP/SSE fixtures and exercises
+the native renderer, chart controls, indicators, source switching, expansion,
+mobile viewport and navigation. The library download was blocked in the local
+build environment: actual Lightweight Charts runtime and Docker image build
+were NOT verified. Validate Railway build logs, chart attribution, real feed
+coverage, desktop and physical iPhone, and gap behaviour during active markets.
+No credentials, production database or live orders are included.
