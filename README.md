@@ -181,3 +181,73 @@ reconnection and delayed/out-of-order trades). Also run `python -m py_compile
 *.py`; JavaScript syntax can be checked by extracting inline scripts and running
 `node --check` on them. These tests do not establish real feed coverage or
 production reliability. No live trading, alerts, portfolio or simulator changes.
+
+## V7.8.1.2 — Unified Data Engine & Alpaca Evaluation
+
+This is a staged, backwards-compatible foreground streaming router and evaluation
+release. Existing Finnhub REST quotes/news, Twelve Data historical/Indian routing,
+alert/portfolio/discovery jobs and simulator rules are deliberately unchanged.
+It does not install a broker or submit paper/live orders. Existing database records
+are retained; startup adds three tables for configuration, history usage and cache.
+
+### Deploy
+
+Replace `app.py`, `index.html`, `Dockerfile`, `README.md`, `.env.example`; add
+`data_engine.py` and `test_data_engine.py`. Use a single commit. Keep existing
+requirements and Railway variables. Back up the persistent SQLite volume as usual.
+The Dockerfile must be updated to copy the new module. Confirm `/version` is
+`7.8.1.2`. Alpaca is off by default and the default foreground stream is Finnhub.
+
+Optional: create an Alpaca paper-only account with Basic market data access. Store
+`ALPACA_API_KEY` and `ALPACA_API_SECRET` in Railway Variables (never GitHub or chat).
+No funding, paid feed, broker order endpoint or extra OpenAI usage is necessary.
+In Resources > Unified data engine, enable Alpaca, save, and use Active mode for a
+market-hours comparison. Development mode prohibits outbound Alpaca requests.
+
+### Evaluation
+
+Select an explicit US exchange and symbol, then open Resources. Start comparison
+and keep the page visible for 60 seconds. Repeat for NVDA, AAPL, LAES, SLNH and SOFI.
+The comparison uses the existing shared Finnhub connection and at most one Alpaca
+IEX connection, with one concurrent comparison per server. It measures raw and
+accepted trade counts during the window, first observed trade time (sampled at
+~1s intervals), last delivery delay and fraction of samples with a fresh trade
+received during the run. Sparse trades do not alone establish a provider defect.
+Stop closes the test subscription; results are transient and not persisted. A
+cached last price may predate the run; raw counts start at the test baseline.
+
+The preferred stream defaults to Finnhub. Select Alpaca to use it directly.
+Automatic or controlled fallback subscribes to both allowed feeds and retains the
+current feed while it is fresh (30s threshold); it selects a fresh alternative if
+needed. Each feed maintains its own bounded cache; candle series and prices are
+replaced on provider change, never merged. This is foreground routing only and
+not a claim of consolidated prices or complete exchange volume. Alpaca subscription
+acknowledgements and unapplied trade corrections/cancels are exposed in diagnostics.
+Observed candles are not provider-certified OHLCV. Duplicate/corrected trades can
+still affect observed volume. New subscription cap defaults to 10 distinct Alpaca
+symbols (existing leases are not forcibly removed when lowering the cap). The
+existing 30-client-reference limit per stream remains. No per-tick REST requests.
+
+### Historical sample
+
+Enable separate IEX historical evaluation and choose a supported timeframe.
+The sample endpoint retrieves up to 250 split-adjusted bars using explicit IEX
+feed, sorts oldest first, validates OHLCV, returns sample analysis, and caches
+up to 128 datasets for five minutes. This sample does not replace the existing
+technical analysis, backtest, alert or simulator data source. Local default caps
+are 100 REST calls per UTC day and 20 per rolling minute, with durable reservations
+before network requests and a 60s cooldown on HTTP 429. A failed request consumes
+one reservation. No automatic cross-feed historical fallback is enabled. Missing
+credentials and Development mode block access. No new network calls occur unless
+Alpaca is enabled and explicitly used. Basic feed coverage is IEX only; access to
+broader consolidated US real-time data is not included.
+
+### Tests and limits
+
+Run `python -m unittest discover -q` (68 tests in the local release build).
+Local mocked provider and API smoke tests, Python compilation and JS syntax checks
+passed. No live credentials used; browser, Railway and real-market tests remain.
+No live quote routing to background jobs, persistent candle history, gap recovery,
+consolidated candles, native minute-bar stream, bid/ask fills, or Indian feed
+integration is introduced here. Provider selection is not automatically ranked
+from evaluation results. No paid plans or new subscriptions were purchased.
