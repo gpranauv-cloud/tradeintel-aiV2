@@ -14,5 +14,5 @@ class StreamTests(unittest.TestCase):
     def test_order(self):
         self.tick();self.tick(p=1,t=time.time()-5);self.assertEqual(self.s.snapshot('LAES')['tick']['price'],3.5)
     def test_release(self):
-        self.tick();self.s.release('LAES');self.assertIsNone(self.s.snapshot('LAES')['tick'])
+        self.tick();self.s.release('LAES');self.assertIsNotNone(self.s.snapshot('LAES')['tick']);self.assertEqual(self.s.snapshot('LAES')['state'],'awaiting_trade')
 if __name__=='__main__':unittest.main()
