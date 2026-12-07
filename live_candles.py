@@ -1,4 +1,4 @@
-"""Bounded in-memory candles from observed Finnhub trades, never historical signals."""
+"""Bounded observed-trade candles; not consolidated or historical signals."""
 from collections import OrderedDict
 import math
 
@@ -13,12 +13,16 @@ class LiveCandles:
         series=self.bars.setdefault(symbol,{})
         for interval in INTERVALS:
             buckets=series.setdefault(interval,OrderedDict()); start=int(stamp)//interval*interval
-            if buckets and start<next(reversed(buckets)):continue
+            if len(buckets)>=120 and start<next(iter(buckets)):continue
             bar=buckets.get(start)
             if bar is None:
-                bar=dict(start=start,open=price,high=price,low=price,close=price,volume=0,events=0)
+                bar=dict(start=start,open=price,high=price,low=price,close=price,volume=0,events=0,first=stamp,last=stamp)
                 buckets[start]=bar
-            bar['high']=max(bar['high'],price);bar['low']=min(bar['low'],price);bar['close']=price;bar['volume']+=volume;bar['events']+=1
+                if len(buckets)>1 and start<max(buckets):
+                    buckets=series[interval]=OrderedDict(sorted(buckets.items()))
+            if stamp<bar['first']:bar['open']=price;bar['first']=stamp
+            if stamp>=bar['last']:bar['close']=price;bar['last']=stamp
+            bar['high']=max(bar['high'],price);bar['low']=min(bar['low'],price);bar['volume']+=volume;bar['events']+=1
             while len(buckets)>120:buckets.popitem(last=False)
     def snapshot(self,symbol,interval,now):
-        return [dict(b,forming=now<b['start']+interval) for b in self.bars.get(symbol,{}).get(interval,{}).values()]
+        return [dict({k:v for k,v in b.items() if k not in ('first','last')},forming=now<b['start']+interval) for b in self.bars.get(symbol,{}).get(interval,{}).values() if b['start']+interval>now-86400]
