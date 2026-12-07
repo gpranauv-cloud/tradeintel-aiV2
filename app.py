@@ -3,6 +3,7 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 import requests
 import pandas as pd
+from charting import chart_rows, FRAMES
 from fastapi import FastAPI, HTTPException, Depends
 from fastapi.responses import HTMLResponse
 from pydantic import BaseModel, Field
@@ -17,9 +18,9 @@ from fastapi import Request
 from fastapi.responses import RedirectResponse, JSONResponse, Response
 from urllib.parse import parse_qs
 COOKIE = 'tradeintel_session'
-RELEASE = '7.8.1.2'
+RELEASE = '7.8.1.3'
 PUBLIC = {'/version','/login','/sw.js','/manifest.json','/icon.svg','/app-icon/192.png','/app-icon/512.png'}
-LOGIN_HTML = """<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>TradeIntel AI · Sign in</title><link rel="manifest" href="/manifest.json"><link rel="apple-touch-icon" href="/app-icon/192.png"><style> *{box-sizing:border-box}body{margin:0;min-height:100dvh;display:grid;place-items:center;background:radial-gradient(ellipse at top left,#392b65,transparent 70%),#0c1423;color:#eaf0ff;font:16px system-ui;padding:24px}main{width:min(100%,420px);padding:30px;border:1px solid #485578;border-radius:24px;background:#172237;box-shadow:0 20px 80px #0005}img{width:68px;border-radius:18px}h1{letter-spacing:-1px;margin:12px 0}h1 span{color:#73e5b6}p{color:#aebbd0;line-height:1.5}label{display:block;margin:16px 0 6px}input:not([type=checkbox]){width:100%;padding:14px;border:1px solid #536180;background:#101a2a;color:white;border-radius:10px;font:inherit}button{width:100%;padding:15px;border:0;border-radius:10px;background:#7760d5;color:white;font:600 16px system-ui;margin-top:20px}small{color:#aebbd0}.error{color:#ff9ab0}</style></head><body><main><img src="/app-icon/192.png" alt=""><h1>TradeIntel <span>AI</span></h1><small>MARKET TERMINAL / V7.8.1.2</small><h2>Welcome back</h2><p>Sign in to your private trading dashboard.</p>ERROR_PLACEHOLDER<form method="post" action="/login"><label for="user">Username</label><input id="user" name="username" value="trader" autocomplete="username" required><label for="pass">Password</label><input id="pass" name="password" type="password" autocomplete="current-password" required><label><input type="checkbox" name="remember" value="yes" checked> Keep me signed in</label><button type="submit">Sign in</button></form><p><small>Private access · HTTPS session</small></p></main></body></html>"""
+LOGIN_HTML = """<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>TradeIntel AI · Sign in</title><link rel="manifest" href="/manifest.json"><link rel="apple-touch-icon" href="/app-icon/192.png"><style> *{box-sizing:border-box}body{margin:0;min-height:100dvh;display:grid;place-items:center;background:radial-gradient(ellipse at top left,#392b65,transparent 70%),#0c1423;color:#eaf0ff;font:16px system-ui;padding:24px}main{width:min(100%,420px);padding:30px;border:1px solid #485578;border-radius:24px;background:#172237;box-shadow:0 20px 80px #0005}img{width:68px;border-radius:18px}h1{letter-spacing:-1px;margin:12px 0}h1 span{color:#73e5b6}p{color:#aebbd0;line-height:1.5}label{display:block;margin:16px 0 6px}input:not([type=checkbox]){width:100%;padding:14px;border:1px solid #536180;background:#101a2a;color:white;border-radius:10px;font:inherit}button{width:100%;padding:15px;border:0;border-radius:10px;background:#7760d5;color:white;font:600 16px system-ui;margin-top:20px}small{color:#aebbd0}.error{color:#ff9ab0}</style></head><body><main><img src="/app-icon/192.png" alt=""><h1>TradeIntel <span>AI</span></h1><small>MARKET TERMINAL / V7.8.1.3</small><h2>Welcome back</h2><p>Sign in to your private trading dashboard.</p>ERROR_PLACEHOLDER<form method="post" action="/login"><label for="user">Username</label><input id="user" name="username" value="trader" autocomplete="username" required><label for="pass">Password</label><input id="pass" name="password" type="password" autocomplete="current-password" required><label><input type="checkbox" name="remember" value="yes" checked> Keep me signed in</label><button type="submit">Sign in</button></form><p><small>Private access · HTTPS session</small></p></main></body></html>"""
 def password_tag():
     return hashlib.sha256(('tradeintel-password:'+os.getenv('APP_PASSWORD','')).encode()).hexdigest()
 def token_hash(token):return hashlib.sha256(token.encode()).hexdigest()
@@ -54,7 +55,7 @@ def fetch(s,exchange='',interval='1day'):
     rows=[]
     for v in reversed(j['values']):
         rows.append({'time':v['datetime'],**{k:float(v[k]) for k in ['open','high','low','close']},'volume':float(v.get('volume') or 0)})
-    return rows,j.get('meta',{})
+    return rows,{**j.get('meta',{}),'chart_received_at':j.get('_arm_received')}
 
 def price_action(rows):
     if len(rows)<2: raise ValueError('Not enough completed candles')
@@ -269,8 +270,8 @@ def home():return (ROOT/'index.html').read_text()
 @app.post('/api/analyze')
 def api_analyze(q:Query):
     try:
-        if q.interval not in ('15min','1day','1h','1week','1month','1year'):raise ValueError('Unsupported timeframe')
-        rows,meta=fetch(check_symbol(q.symbol),q.exchange,'1month' if q.interval=='1year' else q.interval); rows=yearly_rows(rows) if q.interval=='1year' else rows; return {'rows':rows,'meta':meta,'analysis':timeframe_analysis(rows,q.interval=='1year')}
+        if q.interval not in FRAMES:raise ValueError('Unsupported timeframe')
+        rows,meta=fetch(check_symbol(q.symbol),q.exchange,'1month' if q.interval=='1year' else q.interval); rows=yearly_rows(rows) if q.interval=='1year' else rows; return {'rows':rows,'chart_rows':chart_rows(rows,meta,q.interval),'meta':meta,'analysis':timeframe_analysis(rows,q.interval=='1year')}
     except Exception as e:raise HTTPException(400,str(e) if isinstance(e,ValueError) else 'Market data request failed')
 @app.post('/api/research')
 def api_research(q:Query):
@@ -884,9 +885,9 @@ def data_engine_settings(q:DataEngineConfig):
 def data_engine_history(q:Query):
     try:
         if not data_engine.config()['historical']:raise ValueError('Enable historical evaluation first')
-        if q.interval not in ('15min','1h','1day','1week','1month'):raise ValueError('Unsupported timeframe')
+        if q.interval not in ('1min','5min','15min','30min','1h','4h','1day','1week','1month'):raise ValueError('Unsupported timeframe')
         rows,meta=data_engine.history(check_symbol(q.symbol),q.exchange,q.interval)
-        return {'rows':rows,'meta':meta,'analysis':timeframe_analysis(rows)}
+        return {'rows':rows,'chart_rows':chart_rows(rows,meta,q.interval),'meta':meta,'analysis':timeframe_analysis(rows)}
     except ValueError as e:raise HTTPException(400,str(e))
 
 @app.get('/api/data-engine/compare')
@@ -946,3 +947,24 @@ async def live_quotes(request:Request,symbol:str,exchange:str,interval:int=900):
         finally:
             data_engine.release(symbol,names)
     return StreamingResponse(events(),media_type='text/event-stream',headers={'X-Accel-Buffering':'no','Cache-Control':'no-store'})
+
+@app.get('/assets/pro-chart.js')
+def pro_chart_asset():
+    return Response((ROOT/'pro-chart.js').read_text(),media_type='application/javascript')
+
+@app.get('/assets/native-chart.js')
+def native_chart_asset():
+    return Response((ROOT/'native-chart.js').read_text(),media_type='application/javascript')
+
+@app.get('/assets/lightweight-charts.js')
+def chart_library_asset():
+    p=ROOT/'lightweight-charts.js'
+    if not p.is_file():return Response('// chart library unavailable; native fallback remains active',media_type='application/javascript')
+    return Response(p.read_bytes(),media_type='application/javascript')
+
+@app.get('/assets/chart-license')
+def chart_license_asset():
+    p=ROOT/'LIGHTWEIGHT-LICENSE'
+    if not p.is_file():return Response('TradingView library is not installed in this build. See https://github.com/tradingview/lightweight-charts/blob/v5.0.8/LICENSE',media_type='text/plain')
+    n=ROOT/'LIGHTWEIGHT-NOTICE'
+    return Response(p.read_text()+'\n\n'+(n.read_text() if n.is_file() else ''),media_type='text/plain')
