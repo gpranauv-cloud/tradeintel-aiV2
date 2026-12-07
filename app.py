@@ -17,9 +17,9 @@ from fastapi import Request
 from fastapi.responses import RedirectResponse, JSONResponse, Response
 from urllib.parse import parse_qs
 COOKIE = 'tradeintel_session'
-RELEASE = '7.8.1.1'
+RELEASE = '7.8.1.2'
 PUBLIC = {'/version','/login','/sw.js','/manifest.json','/icon.svg','/app-icon/192.png','/app-icon/512.png'}
-LOGIN_HTML = """<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>TradeIntel AI · Sign in</title><link rel="manifest" href="/manifest.json"><link rel="apple-touch-icon" href="/app-icon/192.png"><style> *{box-sizing:border-box}body{margin:0;min-height:100dvh;display:grid;place-items:center;background:radial-gradient(ellipse at top left,#392b65,transparent 70%),#0c1423;color:#eaf0ff;font:16px system-ui;padding:24px}main{width:min(100%,420px);padding:30px;border:1px solid #485578;border-radius:24px;background:#172237;box-shadow:0 20px 80px #0005}img{width:68px;border-radius:18px}h1{letter-spacing:-1px;margin:12px 0}h1 span{color:#73e5b6}p{color:#aebbd0;line-height:1.5}label{display:block;margin:16px 0 6px}input:not([type=checkbox]){width:100%;padding:14px;border:1px solid #536180;background:#101a2a;color:white;border-radius:10px;font:inherit}button{width:100%;padding:15px;border:0;border-radius:10px;background:#7760d5;color:white;font:600 16px system-ui;margin-top:20px}small{color:#aebbd0}.error{color:#ff9ab0}</style></head><body><main><img src="/app-icon/192.png" alt=""><h1>TradeIntel <span>AI</span></h1><small>MARKET TERMINAL / V7.8.1.1</small><h2>Welcome back</h2><p>Sign in to your private trading dashboard.</p>ERROR_PLACEHOLDER<form method="post" action="/login"><label for="user">Username</label><input id="user" name="username" value="trader" autocomplete="username" required><label for="pass">Password</label><input id="pass" name="password" type="password" autocomplete="current-password" required><label><input type="checkbox" name="remember" value="yes" checked> Keep me signed in</label><button type="submit">Sign in</button></form><p><small>Private access · HTTPS session</small></p></main></body></html>"""
+LOGIN_HTML = """<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>TradeIntel AI · Sign in</title><link rel="manifest" href="/manifest.json"><link rel="apple-touch-icon" href="/app-icon/192.png"><style> *{box-sizing:border-box}body{margin:0;min-height:100dvh;display:grid;place-items:center;background:radial-gradient(ellipse at top left,#392b65,transparent 70%),#0c1423;color:#eaf0ff;font:16px system-ui;padding:24px}main{width:min(100%,420px);padding:30px;border:1px solid #485578;border-radius:24px;background:#172237;box-shadow:0 20px 80px #0005}img{width:68px;border-radius:18px}h1{letter-spacing:-1px;margin:12px 0}h1 span{color:#73e5b6}p{color:#aebbd0;line-height:1.5}label{display:block;margin:16px 0 6px}input:not([type=checkbox]){width:100%;padding:14px;border:1px solid #536180;background:#101a2a;color:white;border-radius:10px;font:inherit}button{width:100%;padding:15px;border:0;border-radius:10px;background:#7760d5;color:white;font:600 16px system-ui;margin-top:20px}small{color:#aebbd0}.error{color:#ff9ab0}</style></head><body><main><img src="/app-icon/192.png" alt=""><h1>TradeIntel <span>AI</span></h1><small>MARKET TERMINAL / V7.8.1.2</small><h2>Welcome back</h2><p>Sign in to your private trading dashboard.</p>ERROR_PLACEHOLDER<form method="post" action="/login"><label for="user">Username</label><input id="user" name="username" value="trader" autocomplete="username" required><label for="pass">Password</label><input id="pass" name="password" type="password" autocomplete="current-password" required><label><input type="checkbox" name="remember" value="yes" checked> Keep me signed in</label><button type="submit">Sign in</button></form><p><small>Private access · HTTPS session</small></p></main></body></html>"""
 def password_tag():
     return hashlib.sha256(('tradeintel-password:'+os.getenv('APP_PASSWORD','')).encode()).hexdigest()
 def token_hash(token):return hashlib.sha256(token.encode()).hexdigest()
@@ -208,7 +208,7 @@ def worker():
         stop_event.wait(max(300,int(os.getenv('SCAN_SECONDS','3600'))))
 @asynccontextmanager
 async def lifespan(app):
-    Path(DB).parent.mkdir(parents=True,exist_ok=True); init(); simulator.init(); stop_event.clear(); threading.Thread(target=sim_worker,daemon=True).start(); t=threading.Thread(target=worker,daemon=True); t.start(); threading.Thread(target=price_worker,daemon=True).start(); yield; stop_event.set(); live_stream.shutdown()
+    Path(DB).parent.mkdir(parents=True,exist_ok=True); init(); simulator.init(); stop_event.clear(); threading.Thread(target=sim_worker,daemon=True).start(); t=threading.Thread(target=worker,daemon=True); t.start(); threading.Thread(target=price_worker,daemon=True).start(); yield; stop_event.set(); live_stream.shutdown(); data_engine.shutdown()
 app=FastAPI(lifespan=lifespan,docs_url=None,redoc_url=None,openapi_url=None)
 @app.middleware('http')
 async def session_guard(request:Request,call_next):
@@ -521,6 +521,7 @@ def init():
     init_previous()
     arm.init()
     finn.init()
+    data_engine.init()
     with db() as c:
         c.execute('CREATE TABLE IF NOT EXISTS price_alerts(id INTEGER PRIMARY KEY, symbol TEXT NOT NULL, exchange TEXT NOT NULL, direction TEXT NOT NULL, target REAL NOT NULL, purpose TEXT NOT NULL, repeat INTEGER NOT NULL, enabled INTEGER NOT NULL DEFAULT 1, last_price REAL, last_quote TEXT, checked TEXT, error TEXT, fired INTEGER NOT NULL DEFAULT 0)')
 
@@ -763,7 +764,7 @@ class ResourceConfig(BaseModel):
     mode:str='development'; budget:int=Field(default=0,ge=0,le=750); minute:int=Field(default=7,ge=1,le=7)
     scan:bool=False; alerts:bool=False; discover:bool=False; closed:bool=True
 @app.get('/api/resources')
-def resources():return {**arm.summary(),'finnhub':finn.summary()}
+def resources():return {**arm.summary(),'finnhub':finn.summary(),'data_engine':data_engine.summary()}
 @app.post('/api/resources')
 def resource_settings(q:ResourceConfig):
     try:return arm.save(q.model_dump())
@@ -864,33 +865,84 @@ def live_allowed():
     return arm.config()['mode']!='development' and finn.configured() and finn.summary()['paused_until']<=time.time()
 
 live_stream=LiveStream(live_allowed)
+from data_engine import DataEngine
+data_engine=DataEngine(arm,live_stream,live_allowed)
+
+class DataEngineConfig(BaseModel):
+    enabled:bool=False; preference:str='Finnhub'; fallback:bool=False; historical:bool=False
+    cap:int=Field(default=10,ge=1,le=10); daily:int=Field(default=100,ge=0,le=1000); minute:int=Field(default=20,ge=1,le=100)
+
+@app.get('/api/data-engine')
+def data_engine_status():return data_engine.summary()
+
+@app.post('/api/data-engine')
+def data_engine_settings(q:DataEngineConfig):
+    try:return data_engine.save(q.model_dump())
+    except ValueError as e:raise HTTPException(400,str(e))
+
+@app.post('/api/data-engine/history')
+def data_engine_history(q:Query):
+    try:
+        if not data_engine.config()['historical']:raise ValueError('Enable historical evaluation first')
+        if q.interval not in ('15min','1h','1day','1week','1month'):raise ValueError('Unsupported timeframe')
+        rows,meta=data_engine.history(check_symbol(q.symbol),q.exchange,q.interval)
+        return {'rows':rows,'meta':meta,'analysis':timeframe_analysis(rows)}
+    except ValueError as e:raise HTTPException(400,str(e))
+
+@app.get('/api/data-engine/compare')
+async def data_engine_compare(request:Request,symbol:str,exchange:str):
+    symbol=check_symbol(symbol)
+    if not eligible(symbol,exchange):raise HTTPException(400,'Select a supported US exchange')
+    if not all(data_engine.allowed(n) for n in data_engine.streams):raise HTTPException(409,'Both providers must be enabled with credentials')
+    async def events():
+        if not data_engine.compare_lock.acquire(blocking=False):
+            yield 'data: '+json.dumps({'error':'Another evaluation is running'})+'\n\n';return
+        names=[]
+        try:
+            names=data_engine.acquire(symbol,exchange,compare=True)
+            if len(names)!=2:raise ValueError('Both provider subscriptions required')
+            start=time.monotonic();base={n:data_engine.streams[n].snapshot(symbol)['diagnostics'] for n in names};first={};fresh={n:0 for n in names};samples=0
+            while not await request.is_disconnected():
+                if not await asyncio.to_thread(valid_session,request) or not all(data_engine.allowed(n) for n in names):break
+                elapsed=time.monotonic()-start;out={};samples+=1
+                for n in names:
+                    snap=data_engine.streams[n].snapshot(symbol);d=snap['diagnostics'];count=max(0,d.get('raw',0)-base[n].get('raw',0));accepted=max(0,d.get('accepted',0)-base[n].get('accepted',0))
+                    if count and n not in first:first[n]=elapsed
+                    fresh[n]+=int(snap['state']=='receiving' and accepted>0)
+                    out[n]={'state':snap['state'],'raw':count,'accepted':accepted,'rejected':max(0,d.get('rejected',0)-base[n].get('rejected',0)),'first_observed_seconds':round(first[n],1) if n in first else None,'last_delivery_delay':d.get('delay_seconds') if count else None,'fresh_sample_pct':round(fresh[n]*100/samples,1),'tick':snap['tick'],'last_error':snap['connection']['last_error']}
+                done=elapsed>=60;yield 'data: '+json.dumps({'elapsed':round(elapsed,1),'done':done,'providers':out})+'\n\n'
+                if done:break
+                await asyncio.sleep(1)
+        except ValueError as e:yield 'data: '+json.dumps({'error':str(e)})+'\n\n'
+        finally:data_engine.release(symbol,names);data_engine.compare_lock.release()
+    return StreamingResponse(events(),media_type='text/event-stream',headers={'X-Accel-Buffering':'no','Cache-Control':'no-store'})
 
 @app.get('/api/live/status')
 def live_status(symbol:str=''):
     if symbol:symbol=check_symbol(symbol)
-    return live_stream.snapshot(symbol) | {'enabled':live_allowed()}
+    return live_stream.snapshot(symbol) | {'enabled':any(data_engine.allowed(n) for n in data_engine.streams)}
 
 @app.get('/api/live/quotes')
 async def live_quotes(request:Request,symbol:str,exchange:str,interval:int=900):
     if interval not in (60,300,900,1800,3600):raise HTTPException(400,'Unsupported live interval')
     symbol=check_symbol(symbol)
     if not eligible(symbol,exchange):raise HTTPException(400,'Select an explicit supported US exchange')
-    if not live_allowed():raise HTTPException(409,'Streaming disabled by provider or operating mode')
+    if not any(data_engine.allowed(n) for n in data_engine.streams):raise HTTPException(409,'Streaming disabled by provider or operating mode')
     async def events():
-        acquired=False;last=None;checked=0
+        names=[];last=None;checked=0;active=None
         try:
-            live_stream.acquire(symbol,exchange);acquired=True
+            names=data_engine.acquire(symbol,exchange)
             while not await request.is_disconnected():
                 now=time.monotonic()
                 if now-checked>=5:
                     if not await asyncio.to_thread(valid_session,request):break
                     checked=now
-                d=live_stream.snapshot(symbol,interval); encoded=json.dumps(d,separators=(',',':'))
+                d=data_engine.snapshot(symbol,interval,names,active);active=d.get('provider'); encoded=json.dumps(d,separators=(',',':'))
                 if encoded!=last:yield 'data: '+encoded+'\n\n';last=encoded
                 else:yield ': heartbeat\n\n'
                 await asyncio.sleep(.5)
         except ValueError:
             yield 'data: '+json.dumps({'state':'capacity','tick':None})+'\n\n'
         finally:
-            if acquired:live_stream.release(symbol)
+            data_engine.release(symbol,names)
     return StreamingResponse(events(),media_type='text/event-stream',headers={'X-Accel-Buffering':'no','Cache-Control':'no-store'})
