@@ -1,28 +1,16 @@
-"""Bounded observed-trade candles; not consolidated or historical signals."""
-from collections import OrderedDict
-import math
-
-INTERVALS=(60,300,900,1800,3600)
-class LiveCandles:
-    def __init__(self): self.bars={}
-    def clear(self,symbol=None):
-        if symbol is None:self.bars.clear()
-        else:self.bars.pop(symbol,None)
-    def add(self,symbol,price,stamp,volume):
-        if not all(math.isfinite(x) for x in (price,stamp,volume)) or price<=0 or volume<0:return
-        series=self.bars.setdefault(symbol,{})
-        for interval in INTERVALS:
-            buckets=series.setdefault(interval,OrderedDict()); start=int(stamp)//interval*interval
-            if len(buckets)>=120 and start<next(iter(buckets)):continue
-            bar=buckets.get(start)
-            if bar is None:
-                bar=dict(start=start,open=price,high=price,low=price,close=price,volume=0,events=0,first=stamp,last=stamp)
-                buckets[start]=bar
-                if len(buckets)>1 and start<max(buckets):
-                    buckets=series[interval]=OrderedDict(sorted(buckets.items()))
-            if stamp<bar['first']:bar['open']=price;bar['first']=stamp
-            if stamp>=bar['last']:bar['close']=price;bar['last']=stamp
-            bar['high']=max(bar['high'],price);bar['low']=min(bar['low'],price);bar['volume']+=volume;bar['events']+=1
-            while len(buckets)>120:buckets.popitem(last=False)
-    def snapshot(self,symbol,interval,now):
-        return [dict({k:v for k,v in b.items() if k not in ('first','last')},forming=now<b['start']+interval) for b in self.bars.get(symbol,{}).get(interval,{}).values() if b['start']+interval>now-86400]
+import unittest,time,json
+from live_candles import LiveCandles
+from live_stream import LiveStream
+class CandleTests(unittest.TestCase):
+    def test_ohlcv(self):
+        c=LiveCandles();t=1800
+        for p,v in [(3,2),(4,5),(2,1),(3.5,3)]:c.add('X',p,t,v)
+        a=c.snapshot('X',60,t+20)[0];self.assertEqual([a[k] for k in ('open','high','low','close','volume','events')],[3,4,2,3.5,11,4]);self.assertTrue(a['forming'])
+    def test_gap(self):
+        c=LiveCandles();c.add('X',3,1800,1);c.add('X',4,1980,2);self.assertEqual(len(c.snapshot('X',60,2000)),2);self.assertFalse(c.snapshot('X',60,2000)[0]['forming'])
+    def test_bounded(self):
+        c=LiveCandles();[c.add('X',3,i*60,1) for i in range(130)];self.assertEqual(len(c.snapshot('X',60,9000)),120)
+    def test_stream(self):
+        s=LiveStream(lambda:False);s.refs['X']=1;t=time.time();s.ingest(json.dumps({'type':'trade','data':[{'s':'X','p':3,'t':t*1000,'v':4},{'s':'X','p':4,'t':t*1000,'v':2}]}),{'X'});self.assertEqual(s.snapshot('X',900)['candles'][0]['volume'],6);s.release('X');self.assertEqual(s.snapshot('X',900)['candles'][0]['volume'],6)
+    def test_stale(self):
+        s=LiveStream(lambda:False);s.refs['X']=1;s.ingest(json.dumps({'type':'trade','data':[{'s':'X','p':3,'t':(time.time()-90)*1000,'v':4}]}),{'X'});self.assertEqual(s.snapshot('X',60)['candles'][0]['volume'],4);self.assertEqual(s.snapshot('X')['diagnostics']['delayed'],1)
