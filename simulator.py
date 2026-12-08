@@ -4,7 +4,7 @@ from contextlib import closing
 from datetime import datetime, timezone
 from zoneinfo import ZoneInfo
 
-VERSION='7.8.3'
+VERSION='7.8.4'
 class Simulator:
     def __init__(self,db,market,quote,analysis,permitted,deadline=None):
         self.db=db; self.market=market; self.quote=quote; self.analysis=analysis; self.permitted=permitted; self.deadline=deadline; self.lock=threading.Lock(); self.live_quote=None; self.live_windows={}; self.execution_lock=threading.RLock(); self.live_holds={}
@@ -83,7 +83,7 @@ CREATE TABLE IF NOT EXISTS sim_observations(session INTEGER,symbol TEXT,stamp RE
                     if last and ts<=last[0]:continue
                     if not self.active(sid) or not self.permitted():break
                     attempted+=1
-                    try:a=self.analysis(sym,ex,p,ts)
+                    try:a=self.analysis(sym,ex,p,ts,cfg) if cfg.get("profile") else self.analysis(sym,ex,p,ts)
                     except Exception as exc:a={'error':str(exc)[:180]}
                     if not self.permitted() or self.market(ex,sym).get('state')!='open' or time.time()-ts>180 or (cfg.get('deadline') and time.time()>=cfg['deadline']):continue
                     if cfg.get('execution_mode')=='live':
@@ -118,33 +118,38 @@ CREATE TABLE IF NOT EXISTS sim_observations(session INTEGER,symbol TEXT,stamp RE
             evidence=json.dumps({'quote':q,'analysis':a,'strategy_version':VERSION if live else '7.6.0'},allow_nan=False,default=str)
             if newbar and bias in ('Bullish','Bearish') and issued+3600<session_close:
                 c.execute('INSERT OR IGNORE INTO sim_predictions(session,symbol,stamp,due,price,direction,bar,evidence) VALUES(?,?,?,?,?,?,?,?)',(sid,sym,issued,issued+3600,p,bias,bar,evidence))
+            from strategies import PROFILES
+            min_rr=PROFILES[cfg['profile']]['rr'] if cfg.get('profile') else 2
+            already_entered=bool(bar and any(json.loads(o['evidence']).get('analysis',{}).get('bar')==bar for o in c.execute("SELECT evidence FROM sim_orders WHERE session=? AND symbol=? AND side='BUY'",(sid,sym)))) if cfg.get('profile') else False
             cash=s['cash']; slip=cfg['slippage_bps']/10000; fee=cfg['fee']; action='WAIT'; reason=a.get('error') or a.get('reason') or 'No confirmed entry'; fill=qty=pnl=None
             if h:
                 c.execute('UPDATE sim_positions SET mark=?,stamp=? WHERE session=? AND symbol=?',(p,ts,sid,sym))
                 reason='Existing position: no exit condition'; action='HOLD'
-                technical_exit=a.get('sell_now')=='REASSESS' and (not live or (a.get('technical',{}).get('trend')=='Bearish' or p<(a.get('technical',{}).get('support') or 0)))
+                technical_exit=not cfg.get('profile') and a.get('sell_now')=='REASSESS' and (not live or (a.get('technical',{}).get('trend')=='Bearish' or p<(a.get('technical',{}).get('support') or 0)))
                 if p<=h['stop'] or p>=h['target'] or technical_exit:
                     action='SELL';reason='Protective stop reached' if p<=h['stop'] else 'Profit target reached' if p>=h['target'] else a.get('sell_reason','Technical exit signal')
                     qty=h['qty'];fill=p*(1-slip); proceeds=qty*fill-fee;cash+=proceeds;pnl=proceeds-h['cost'];c.execute('DELETE FROM sim_positions WHERE session=? AND symbol=?',(sid,sym))
                     evidence=json.dumps({'quote':q,'analysis':a,'position':dict(h),'strategy_version':VERSION if live else '7.6.0'},allow_nan=False,default=str)
             elif live and daily['halted']:reason='Daily loss limit reached; new entries blocked'
             elif live and c.execute('SELECT 1 FROM sim_positions WHERE session=? AND stamp<?',(sid,now-30)).fetchone():reason='Existing position has a stale mark; new entries blocked'
-            elif newbar and a.get('buy_now')=='BUY WATCH':
+            elif (newbar or (cfg.get('profile') and bar and not already_entered)) and not already_entered and a.get('buy_now')=='BUY WATCH':
                 risk=(a.get('risk') or {}).get('price'); target=(a.get('buy') or {}).get('price');fill=p*(1+slip)
-                if risk and target and 0<risk<fill<target and (target-fill)/(fill-risk)>=2 and (not live or a.get('entry_floor',p)<=p<=a.get('entry_ceiling',p)):
+                if risk and target and 0<risk<fill<target and (not cfg.get('profile') or .15*(a.get('technical',{}).get('atr') or 0)<=p-risk<=3*(a.get('technical',{}).get('atr') or 0)) and (target-fill)/(fill-risk)>=min_rr and (not live or a.get('entry_floor',p)<=p<=a.get('entry_ceiling',p)):
                     reserve=fee*(c.execute('SELECT COUNT(*) FROM sim_positions WHERE session=?',(sid,)).fetchone()[0]+1)
                     account_equity=self.equity(c,s) if live else s['capital']; allocation=min(max(0,cash-reserve),account_equity*cfg['allocation_pct']/100); risk_cash=account_equity*cfg['risk_pct']/100
                     qty=math.floor(max(0,min((allocation-fee)/fill,(risk_cash-2*fee)/(fill-risk*(1-slip))))*1000000)/1000000
                     cost=qty*fill+fee
                     net_rr=((qty*(target*(1-slip)-fill)-2*fee)/(qty*(fill-risk*(1-slip))+2*fee)) if qty>0 else 0
-                    if qty>0 and cost<=cash and (not live or net_rr>=2):
+                    if qty>0 and cost<=cash and (not live or net_rr>=min_rr):
                         action='BUY';reason=a['reason'];cash-=cost;c.execute('INSERT INTO sim_positions VALUES(?,?,?,?,?,?,?,?,?)',(sid,sym,qty,fill,cost,risk,target,p,ts))
                     else:reason='Insufficient virtual cash, risk budget or net reward-to-risk after costs'
                 else:reason='Entry blocked: observed stop/target or reward-to-risk invalid after slippage'
+            if cfg.get('profile') and already_entered and not h and not daily['halted']:reason='Already entered on this completed candle; waiting for a new candle'
             if live:
                 ev=json.loads(evidence);checks=dict(a.get('checklist') or {});risk=(a.get('risk') or {}).get('price');target=(a.get('buy') or {}).get('price');f=p*(1+slip)
                 checks['Price near confirmation']=bool(a.get('bar') and a.get('entry_floor',p)<=p<=a.get('entry_ceiling',p))
-                checks['Observed reward/risk ≥ 2']=bool(risk and target and 0<risk<f<target and (target-f)/(f-risk)>=2)
+                checks['Observed reward/risk' if cfg.get('profile') else 'Observed reward/risk ≥ 2']=bool(risk and target and 0<risk<f<target and (target-f)/(f-risk)>=min_rr)
+                if cfg.get('profile'):checks['No prior entry on this candle']=not already_entered
                 ev['analysis']={**a,'checklist':checks};ev['risk']={'day':daily['day'],'daily_baseline':daily['baseline'],'daily_halted':daily['halted'],'cash_before':s['cash'],'entry_bar_new':newbar,'estimated_net_rr':locals().get('net_rr') if not h else None};ev['action']=action;ev['reason']=reason;evidence=json.dumps(ev,allow_nan=False,default=str)
             if action in ('BUY','SELL'):
                 c.execute('INSERT INTO sim_orders(session,symbol,stamp,side,quote,fill,qty,fee,pnl,reason,evidence,version) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)',(sid,sym,issued,action,p,fill,qty,fee,pnl,reason,evidence,VERSION if live else '7.6.0'))
@@ -205,7 +210,8 @@ CREATE TABLE IF NOT EXISTS sim_observations(session INTEGER,symbol TEXT,stamp RE
             daily=self.day_risk(c,s,cfg,now);cash=s['cash']
             if reason:
                 fill=p*(1-cfg['slippage_bps']/10000);fee=cfg['fee'];qty=h['qty'];proceeds=qty*fill-fee;cash+=proceeds;pnl=proceeds-h['cost']
-                evidence=json.dumps(dict(quote=q,position=dict(h),strategy_version=VERSION,execution='live observed trade'),allow_nan=False,default=str)
+                buy=c.execute("SELECT evidence FROM sim_orders WHERE session=? AND symbol=? AND side='BUY' ORDER BY id DESC LIMIT 1",(sid,symbol)).fetchone(); entry_analysis=json.loads(buy['evidence']).get('analysis',{}) if buy else {}
+                evidence=json.dumps(dict(quote=q,position=dict(h),strategy_version=VERSION,execution='live observed trade',entry_strategy=entry_analysis.get('strategy','Legacy breakout')),allow_nan=False,default=str)
                 c.execute('DELETE FROM sim_positions WHERE session=? AND symbol=?',(sid,symbol))
                 c.execute('INSERT INTO sim_orders(session,symbol,stamp,side,quote,fill,qty,fee,pnl,reason,evidence,version) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)',(sid,symbol,now,'SELL',p,fill,qty,fee,pnl,reason,evidence,VERSION))
                 c.execute('INSERT INTO sim_decisions(session,symbol,stamp,action,reason,evidence) VALUES(?,?,?,?,?,?)',(sid,symbol,now,'SELL',reason,evidence))
@@ -242,6 +248,18 @@ CREATE TABLE IF NOT EXISTS sim_observations(session INTEGER,symbol TEXT,stamp RE
             benchmark=100*sum(r['last_price']/r['first_price']-1 for r in refs)/len(refs) if refs and len(refs)==len(result['session']['config']['stocks']) else None
             result['by_stock']=[{'symbol':item['symbol'],'correct':sum(p['symbol']==item['symbol'] and p['outcome']=='Correct' for p in result['predictions']),'incorrect':sum(p['symbol']==item['symbol'] and p['outcome']=='Incorrect' for p in result['predictions'])} for item in result['session']['config']['stocks']]
             result['metrics']={'closed_trades':len(closed),'target_exits':sum(o['reason']=='Profit target reached' for o in result['orders'] if o['side']=='SELL'),'stop_exits':sum(o['reason']=='Protective stop reached' for o in result['orders'] if o['side']=='SELL'),'benchmark':benchmark,'equity':equity,'pnl':equity-s['capital'],'realized':sum(closed),'drawdown':dd,'win_rate':100*sum(x>0 for x in closed)/len(closed) if closed else None,'profit_factor':sum(x for x in closed if x>0)/loss if loss else None,'counts':counts,'accuracy':100*counts['Correct']/decisive if decisive else None}
+            from collections import Counter
+            rejected=Counter(r[0] for r in c.execute("SELECT reason FROM sim_decisions WHERE session=? AND action='WAIT'",(sid,)))
+            result['rejection_stats']=[{'reason':k,'count':v} for k,v in rejected.most_common(12)]
+            stats={}; pending={}
+            for o in reversed(result['orders']):
+                ev=json.loads(o['evidence']); sym=o['symbol']
+                if o['side']=='BUY':
+                    name=ev.get('analysis',{}).get('strategy','Legacy breakout');pending[sym]=name
+                    row=stats.setdefault(name,dict(strategy=name,entries=0,closed=0,wins=0,pnl=0));row['entries']+=1
+                elif o['side']=='SELL':
+                    name=pending.pop(sym,ev.get('entry_strategy','Legacy breakout'));row=stats.setdefault(name,dict(strategy=name,entries=0,closed=0,wins=0,pnl=0));row['closed']+=1;row['wins']+=int(o['pnl']>0);row['pnl']+=o['pnl']
+            result['strategy_stats']=list(stats.values())
             result['daily_risk']=next((dict(r) for r in c.execute('SELECT * FROM sim_day_risk WHERE session=? ORDER BY day DESC LIMIT 1',(sid,))),None)
             result['totals']={k:len(result[k]) for k in ('orders','predictions','curve')}
             result['totals']['decisions']=c.execute('SELECT COUNT(*) FROM sim_decisions WHERE session=?',(sid,)).fetchone()[0]
