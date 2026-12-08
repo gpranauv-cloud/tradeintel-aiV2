@@ -1,5 +1,5 @@
 import os, re, json, time, math, sqlite3, threading, secrets, logging
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, closing
 from pathlib import Path
 import requests
 import pandas as pd
@@ -18,9 +18,9 @@ from fastapi import Request
 from fastapi.responses import RedirectResponse, JSONResponse, Response
 from urllib.parse import parse_qs
 COOKIE = 'tradeintel_session'
-RELEASE = '7.8.1.3'
+RELEASE = '7.8.3'
 PUBLIC = {'/version','/login','/sw.js','/manifest.json','/icon.svg','/app-icon/192.png','/app-icon/512.png'}
-LOGIN_HTML = """<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>TradeIntel AI · Sign in</title><link rel="manifest" href="/manifest.json"><link rel="apple-touch-icon" href="/app-icon/192.png"><style> *{box-sizing:border-box}body{margin:0;min-height:100dvh;display:grid;place-items:center;background:radial-gradient(ellipse at top left,#392b65,transparent 70%),#0c1423;color:#eaf0ff;font:16px system-ui;padding:24px}main{width:min(100%,420px);padding:30px;border:1px solid #485578;border-radius:24px;background:#172237;box-shadow:0 20px 80px #0005}img{width:68px;border-radius:18px}h1{letter-spacing:-1px;margin:12px 0}h1 span{color:#73e5b6}p{color:#aebbd0;line-height:1.5}label{display:block;margin:16px 0 6px}input:not([type=checkbox]){width:100%;padding:14px;border:1px solid #536180;background:#101a2a;color:white;border-radius:10px;font:inherit}button{width:100%;padding:15px;border:0;border-radius:10px;background:#7760d5;color:white;font:600 16px system-ui;margin-top:20px}small{color:#aebbd0}.error{color:#ff9ab0}</style></head><body><main><img src="/app-icon/192.png" alt=""><h1>TradeIntel <span>AI</span></h1><small>MARKET TERMINAL / V7.8.1.3</small><h2>Welcome back</h2><p>Sign in to your private trading dashboard.</p>ERROR_PLACEHOLDER<form method="post" action="/login"><label for="user">Username</label><input id="user" name="username" value="trader" autocomplete="username" required><label for="pass">Password</label><input id="pass" name="password" type="password" autocomplete="current-password" required><label><input type="checkbox" name="remember" value="yes" checked> Keep me signed in</label><button type="submit">Sign in</button></form><p><small>Private access · HTTPS session</small></p></main></body></html>"""
+LOGIN_HTML = """<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>TradeIntel AI · Sign in</title><link rel="manifest" href="/manifest.json"><link rel="apple-touch-icon" href="/app-icon/192.png"><style> *{box-sizing:border-box}body{margin:0;min-height:100dvh;display:grid;place-items:center;background:radial-gradient(ellipse at top left,#392b65,transparent 70%),#0c1423;color:#eaf0ff;font:16px system-ui;padding:24px}main{width:min(100%,420px);padding:30px;border:1px solid #485578;border-radius:24px;background:#172237;box-shadow:0 20px 80px #0005}img{width:68px;border-radius:18px}h1{letter-spacing:-1px;margin:12px 0}h1 span{color:#73e5b6}p{color:#aebbd0;line-height:1.5}label{display:block;margin:16px 0 6px}input:not([type=checkbox]){width:100%;padding:14px;border:1px solid #536180;background:#101a2a;color:white;border-radius:10px;font:inherit}button{width:100%;padding:15px;border:0;border-radius:10px;background:#7760d5;color:white;font:600 16px system-ui;margin-top:20px}small{color:#aebbd0}.error{color:#ff9ab0}</style></head><body><main><img src="/app-icon/192.png" alt=""><h1>TradeIntel <span>AI</span></h1><small>MARKET TERMINAL / V7.8.3</small><h2>Welcome back</h2><p>Sign in to your private trading dashboard.</p>ERROR_PLACEHOLDER<form method="post" action="/login"><label for="user">Username</label><input id="user" name="username" value="trader" autocomplete="username" required><label for="pass">Password</label><input id="pass" name="password" type="password" autocomplete="current-password" required><label><input type="checkbox" name="remember" value="yes" checked> Keep me signed in</label><button type="submit">Sign in</button></form><p><small>Private access · HTTPS session</small></p></main></body></html>"""
 def password_tag():
     return hashlib.sha256(('tradeintel-password:'+os.getenv('APP_PASSWORD','')).encode()).hexdigest()
 def token_hash(token):return hashlib.sha256(token.encode()).hexdigest()
@@ -209,7 +209,7 @@ def worker():
         stop_event.wait(max(300,int(os.getenv('SCAN_SECONDS','3600'))))
 @asynccontextmanager
 async def lifespan(app):
-    Path(DB).parent.mkdir(parents=True,exist_ok=True); init(); simulator.init(); stop_event.clear(); threading.Thread(target=sim_worker,daemon=True).start(); t=threading.Thread(target=worker,daemon=True); t.start(); threading.Thread(target=price_worker,daemon=True).start(); yield; stop_event.set(); live_stream.shutdown(); data_engine.shutdown()
+    Path(DB).parent.mkdir(parents=True,exist_ok=True); init(); simulator.init(); stop_event.clear(); threading.Thread(target=sim_worker,daemon=True).start(); t=threading.Thread(target=worker,daemon=True); t.start(); threading.Thread(target=price_worker,daemon=True).start(); rt_thread=threading.Thread(target=realtime.run,args=(stop_event,),daemon=True); rt_thread.start(); threading.Thread(target=rt_notify_worker,daemon=True).start(); yield; stop_event.set(); rt_thread.join(timeout=5); live_stream.shutdown(); data_engine.shutdown()
 app=FastAPI(lifespan=lifespan,docs_url=None,redoc_url=None,openapi_url=None)
 @app.middleware('http')
 async def session_guard(request:Request,call_next):
@@ -569,24 +569,31 @@ def delete_alert(id:int):
     with db() as c:c.execute('DELETE FROM price_alerts WHERE id=?',(id,))
     return {'ok':True}
 
-def evaluate_price_alert(a, q):
+def evaluate_price_alert(a, q, reset=False, async_notify=False):
     p=q.get('price');raw_stamp=str(q.get('timestamp') or q.get('datetime') or ''); provider=q.get('provider','Twelve Data');stamp=provider+'|'+raw_stamp if raw_stamp else ''
     if q.get('cache_stale'):raise ValueError('Stale quote; alert paused')
     if p is None or not math.isfinite(p) or p<=0 or not stamp:raise ValueError('Quote price or provider timestamp unavailable')
-    if stamp==a['last_quote']:return None
+    if stamp==a['last_quote'] and not reset:return None
     # Ignore out-of-order provider quotes, where timestamps are comparable.
     same_provider=bool(a['last_quote'] and a['last_quote'].startswith(provider+'|'))
-    if same_provider and stamp<a['last_quote']:return None
-    prev=a['last_price'] if same_provider else None;above=a['direction']=='above';target=a['target']
+    if same_provider and stamp<a['last_quote'] and not reset:return None
+    prev=a['last_price'] if same_provider and not reset else None;above=a['direction']=='above';target=a['target']
     # First observation establishes a baseline; actual crossing required.
     hit=prev is not None and ((prev<target<=p) if above else (prev>target>=p))
-    with db() as c:
+    # Coalesce same-side database writes, never coalesce threshold transitions.
+    if async_notify and not reset and prev is not None and not hit and ((prev<target)==(p<target) if above else (prev>target)==(p>target)):
+        try:
+            if float(raw_stamp.split(':')[0])-float(a['last_quote'].split('|',1)[1].split(':')[0])<1:return None
+        except (ValueError,IndexError,TypeError):pass
+    with closing(db()) as c,c:
         updated=c.execute('UPDATE price_alerts SET last_price=?,last_quote=?,checked=CURRENT_TIMESTAMP,error=NULL,fired=fired+?,enabled=? WHERE id=? AND enabled=1 AND last_quote IS ?',(p,stamp,int(hit),int(not hit or a['repeat']),a['id'],a['last_quote'])).rowcount
         if hit and updated:
             msg=f"PRICE ALERT | {a['symbol']} {a['exchange']} | {a['purpose']}\nCrossed {a['direction']} {target:g}; observed {p:g} {q.get('currency') or ''}. Provider time {stamp}. Feed may be delayed; no order placed."
             c.execute('INSERT INTO events(symbol,message) VALUES(?,?)',(a['symbol'],msg))
         else:msg=None
-    if msg:
+    if msg and async_notify:
+        rt_enqueue_notification(msg)
+    elif msg:
         try:send_push(msg)
         except Exception:logging.warning('Price alert push unavailable')
         if os.getenv('TELEGRAM_BOT_TOKEN') and os.getenv('TELEGRAM_CHAT_ID'):
@@ -601,6 +608,7 @@ def price_scan():
     for (s,e),alerts in groups.items():
         if stop_event.is_set():break
         if not arm.allowed('alerts',s,e):continue
+        if eligible(s,e) and rt_config()['enabled']:continue  # US live mode owns these alerts, even when capacity/feed is unavailable.
         try:
             q=quote(s,e)
             for a in alerts:evaluate_price_alert(a,q)
@@ -682,9 +690,8 @@ def symbol_search(q:str, market:str='All'):
 def calendar_for(name):
     import exchange_calendars as xc
     return xc.get_calendar(name)
-@app.get('/api/market-clock')
-def market_clock(exchange:str='',symbol:str=''):
-    ex=exchange.upper(); now=pd.Timestamp.now(tz='UTC')
+def regular_market_clock(exchange:str='',symbol:str='',now=None):
+    ex=exchange.upper(); now=pd.Timestamp.now(tz='UTC') if now is None else pd.Timestamp(now).tz_convert('UTC')
     if ex in ('CRYPTO','BINANCE','COINBASE','KRAKEN','BITSTAMP','BYBIT','KUCOIN'):return {'state':'continuous','exchange':ex}
     # BSE calendar is not a substitute for NSE; unsupported calendars fail closed.
     name={'NASDAQ':'XNAS','NYSE':'XNYS','NYSE ARCA':'XNYS','BSE':'XBOM'}.get(ex)
@@ -706,6 +713,35 @@ def market_clock(exchange:str='',symbol:str=''):
             if op>now:return {'state':'closed','exchange':ex,'boundary':op.isoformat(),'start':op.isoformat(),'end':cl.isoformat()}
     except Exception:pass
     return {'state':'unknown','exchange':ex,'reason':'Calendar coverage unavailable.'}
+
+# Advisory Nasdaq extended-session schedule; never changes regular-session automation gates.
+def nasdaq_session_advisory(now, cal):
+    now=pd.Timestamp(now).tz_convert('America/New_York')
+    if now < pd.Timestamp('2026-12-06 21:00',tz='America/New_York'):return None
+    day=pd.Timestamp(now.date())
+    def at(date,hour,minute=0):
+        return (pd.Timestamp(date)+pd.Timedelta(hours=hour,minutes=minute)).tz_localize('America/New_York')
+    windows=[]
+    for label in cal.sessions_in_range(day-pd.Timedelta(days=1),day+pd.Timedelta(days=8)):
+        d=pd.Timestamp(label).tz_localize(None).normalize()
+        op=cal.session_open(label).tz_convert('America/New_York');cl=cal.session_close(label).tz_convert('America/New_York')
+        if cl.hour!=16 or cl.minute!=0:continue # special schedules require exchange confirmation
+        windows.extend([('overnight',at(d-pd.Timedelta(days=1),21),at(d,3,55)),('pre-market',at(d,4),op),('after-hours',cl,at(d,20))])
+    windows=[w for w in windows if w[1]>=pd.Timestamp('2026-12-06 21:00',tz='America/New_York')]
+    for name,start,end in sorted(windows,key=lambda w:w[1]):
+        if start<=now<end:
+            return {'session':name,'scheduled_active':True,'start':start.isoformat(),'end':end.isoformat(),'boundary':end.isoformat(),'advisory':True}
+        if start>now:
+            return {'session':name,'scheduled_active':False,'start':start.isoformat(),'end':end.isoformat(),'boundary':start.isoformat(),'advisory':True}
+    return None
+
+@app.get('/api/market-clock')
+def market_clock(exchange:str='',symbol:str=''):
+    now=pd.Timestamp.now(tz='UTC'); result=regular_market_clock(exchange,symbol,now)
+    if result['exchange']=='NASDAQ' and result['state']!='unknown':
+        try:result['extended_session']=nasdaq_session_advisory(now,calendar_for('XNAS'))
+        except Exception:pass
+    return result
 
 # Uses observed pivots, recent candle extremes and moving averages; never invents a nearby level.
 def nearby_plan(rows, a, p, horizon='swing'):
@@ -808,7 +844,7 @@ def sim_analysis(symbol,exchange,price,stamp):
     if age<0 or age>4*86400 or (stamp-op>=7200 and age>7200):raise ValueError('Completed candle timestamp unavailable or stale')
     a=timeframe_analysis(rows); d=nearby_plan(rows,a,price,'swing')
     from visual import roadmap
-    d.update(roadmap=roadmap(rows,a,price,'swing'),technical=a,interval='1h')
+    d.update(roadmap=roadmap(rows,a,price,'swing'),technical=a,interval='1h',entry_floor=rows[-2]['close'],entry_ceiling=rows[-2]['close']+.25*(a.get('atr') or 0),checklist={'Bullish trend':a.get('trend')=='Bullish','RSI in range':50<(a.get('rsi') or 0)<75,'Volume confirmation':(a.get('relative_volume') or 0)>=1.5,'Breakout confirmed':rows[-2]['close']>max(r['high'] for r in rows[-7:-2]),'Observed reward/risk ≥ 2':(d.get('current_rr') or 0)>=2,'Price near confirmation':rows[-2]['close']<=price<=rows[-2]['close']+.25*(a.get('atr') or 0)})
     return d
 
 def sim_deadline(days):
@@ -822,21 +858,29 @@ class SimStock(BaseModel):
     symbol:str; exchange:str
 class SimConfig(BaseModel):
     stocks:list[SimStock]=Field(min_length=1,max_length=5)
-    capital:float=Field(default=200,ge=10,le=1000000)
+    capital:float=Field(default=1000,ge=10,le=1000000)
     interval:int=Field(default=15,ge=5,le=60)
     days:int=Field(default=5,ge=1,le=30)
     allocation_pct:float=Field(default=20,gt=0,le=100)
     risk_pct:float=Field(default=1,gt=0,le=5)
+    daily_loss_pct:float=Field(default=3,gt=0,le=20)
     fee:float=Field(default=.05,ge=0,le=10)
     slippage_bps:float=Field(default=10,ge=0,le=100)
 class SimControl(BaseModel):
     action:str
 @app.get('/api/simulator')
-def sim_report(session_id:int|None=None,full:bool=False):return simulator.report(session_id,full)
+def sim_report(session_id:int|None=None,full:bool=False):
+    d=simulator.report(session_id,full)
+    if d.get('session') and d['session']['state']=='running' and d['session']['config'].get('execution_mode')=='live':
+        rows={(r['symbol'],r['exchange']):r for r in realtime_status()['rows']}
+        d['live_health']={'dropped':realtime.dropped,'simulator_error':realtime.simulator_error,'simulator_errors':realtime.simulator_errors}
+        for item in d['universe']:
+            r=rows.get((item['symbol'],item['exchange']),{});item['live']=dict(state=r.get('state','not_monitored'),quote=r.get('quote'))
+    return d
 @app.post('/api/simulator')
 def sim_create(q:SimConfig):
     try:
-        cfg=q.model_dump(); seen=set()
+        cfg=q.model_dump(); cfg['execution_mode']='live'; seen=set()
         for item in cfg['stocks']:
             item['symbol']=check_symbol(item['symbol']); item['exchange']=item['exchange'].strip().upper()
             if item['exchange'] not in ('NASDAQ','NYSE','NYSE ARCA') or not eligible(item['symbol'],item['exchange']) or item['symbol'] in seen:raise ValueError('Choose distinct US symbols with explicit supported exchanges')
@@ -846,7 +890,11 @@ def sim_create(q:SimConfig):
 @app.post('/api/simulator/{sid}')
 def sim_control(sid:int,q:SimControl):
     try:
-        if q.action=='start' and (not finn.configured() or not os.getenv('TWELVE_DATA_API_KEY')):raise ValueError('Simulator requires enabled Finnhub and Twelve Data API keys')
+        if q.action=='start':
+            old=simulator.report(sid).get('session')
+            if not old or old['id']!=sid:raise ValueError('Session unavailable')
+            live=old['config'].get('execution_mode')=='live'
+            if not os.getenv('TWELVE_DATA_API_KEY') or not (any(data_engine.allowed(n) for n in data_engine.streams) if live else finn.configured()):raise ValueError('Simulator requires historical API key and an enabled eligible streaming provider')
         simulator.control(sid,q.action);return simulator.report(sid)
     except ValueError as e:raise HTTPException(400,str(e))
 def sim_worker():
@@ -968,3 +1016,97 @@ def chart_license_asset():
     if not p.is_file():return Response('TradingView library is not installed in this build. See https://github.com/tradingview/lightweight-charts/blob/v5.0.8/LICENSE',media_type='text/plain')
     n=ROOT/'LIGHTWEIGHT-NOTICE'
     return Response(p.read_text()+'\n\n'+(n.read_text() if n.is_file() else ''),media_type='text/plain')
+
+
+# V7.8.2: optional server-side live monitoring. REST and simulator rules stay intact.
+import queue
+from realtime import Realtime
+RT_DEFAULT=dict(enabled=False,portfolio=True,discover=False,cap=5)
+def rt_config():
+    return {**RT_DEFAULT,**json.loads(setting('realtime782','{}'))}
+
+class RealtimeConfig(BaseModel):
+    enabled:bool=False; portfolio:bool=True; discover:bool=False; cap:int=Field(default=5,ge=1,le=10)
+
+def rt_policy(s,e):
+    return arm.config()['mode'] in ('economy','active') and eligible(s,e) and arm.market(s,e)=='open' and (rt_config()['enabled'] or any(x[:2]==(s,e) for x in simulator.live_demand()))
+
+def rt_demand(include_overflow=False):
+    cfg=rt_config(); ac=arm.config(); wanted={}
+    if ac['mode'] not in ('economy','active'):return wanted
+    def add(s,e,kind):
+        key=(s.upper(),e.strip().upper())
+        if key in wanted:wanted[key].add(kind);return
+        if (include_overflow or len(wanted)<cfg['cap']) and eligible(*key) and arm.market(*key)=='open':wanted[key]={kind}
+    sim_stocks=simulator.live_demand()
+    for s,e,held in sim_stocks:
+        if held:add(s,e,'Simulator')
+    with closing(db()) as c:
+        if cfg['enabled'] and ac['alerts']:
+            for r in c.execute('SELECT symbol,exchange FROM price_alerts WHERE enabled=1 ORDER BY id'):add(*r,'Alerts')
+        for s,e,held in sim_stocks:add(s,e,'Simulator')
+        if cfg['enabled'] and cfg['portfolio']:
+            for r in c.execute("SELECT symbol,exchange FROM holdings WHERE currency='USD' ORDER BY id"):add(*r,'Portfolio')
+        if cfg['enabled'] and cfg['discover'] and ac['discover'] and setting('discovery','0')=='1':
+            for r in c.execute('SELECT * FROM discovery ORDER BY stamp DESC'):
+                d=json.loads(r['result'])
+                if d.get('signal')=='BUY WATCH' or d.get('trend')=='Bullish':add(r['symbol'],r['exchange'],'Discover')
+    return wanted
+
+def rt_alerts(s,e):
+    if not rt_config()['enabled'] or not arm.config()['alerts']:return []
+    with closing(db()) as c:return c.execute('SELECT * FROM price_alerts WHERE enabled=1 AND symbol=? AND UPPER(exchange)=?',(s,e)).fetchall()
+
+rt_notifications=queue.Queue(128);rt_notification_drops=0
+def rt_enqueue_notification(msg):
+    global rt_notification_drops
+    try:rt_notifications.put_nowait(msg)
+    except queue.Full:rt_notification_drops+=1
+
+def rt_notify_worker():
+    while not stop_event.is_set():
+        try:msg=rt_notifications.get(timeout=.5)
+        except queue.Empty:continue
+        try:send_push(msg)
+        except Exception:logging.warning('Live alert push unavailable')
+        if os.getenv('TELEGRAM_BOT_TOKEN') and os.getenv('TELEGRAM_CHAT_ID'):
+            try:telegram(msg)
+            except Exception:logging.warning('Live alert Telegram unavailable')
+
+realtime=Realtime(data_engine,rt_demand,rt_policy,rt_alerts,lambda a,q,reset:evaluate_price_alert(a,q,reset,True))
+realtime.simulator_event=simulator.live_event
+def sim_live_quote(s,e):
+    if 'Simulator' not in realtime.consumers.get((s,e),()):raise ValueError('Simulator live subscription not yet active; check shared capacity')
+    if realtime.simulator_error:raise ValueError('Live simulator event processing unavailable; check monitoring health')
+    for r in realtime.status()['rows']:
+        if (r['symbol'],r['exchange'])==(s,e) and r['state']=='receiving' and r['quote']:
+            return {**r['quote'],'cache_stale':False}
+    raise ValueError('Waiting for fresh shared live trade; check monitoring capacity and provider')
+simulator.live_quote=sim_live_quote
+
+@app.get('/api/realtime')
+def realtime_status():
+    d=realtime.status();wanted=rt_demand(True);selected=set(list(wanted)[:rt_config()['cap']]);rows=d['rows'];seen={(r['symbol'],r['exchange']) for r in rows}
+    for r in rows:
+        key=(r['symbol'],r['exchange']);r['consumers']=sorted(wanted.get(key,[]))
+        if key not in selected:r['state']='disabled'
+    for key,kinds in wanted.items():
+        if key not in seen:rows.append(dict(symbol=key[0],exchange=key[1],consumers=sorted(kinds),state='waiting_capacity' if key in selected else 'outside_cap',quote=None,providers=[]))
+    return {**d,'config':rt_config(),'mode':arm.config()['mode'],'notification_drops':rt_notification_drops}
+
+@app.post('/api/realtime')
+def realtime_config(q:RealtimeConfig):
+    with db() as c:c.execute("INSERT OR REPLACE INTO config VALUES('realtime782',?)",(json.dumps(q.model_dump()),))
+    return {'config':rt_config()}
+
+@app.get('/api/realtime/portfolio')
+def realtime_portfolio():
+    live={(r['symbol'],r['exchange']):r for r in realtime_status()['rows']}; totals={};rows=[]
+    for h in holdings():
+        r=live.get((h['symbol'],h['exchange'].strip().upper()),{});q=r.get('quote');fresh=r.get('state')=='receiving' and h['currency']=='USD' and q is not None
+        cost=h['quantity']*h['cost'];v=h['quantity']*q['price'] if fresh else None
+        t=totals.setdefault(h['currency'],dict(cost=0,value=0,missing=0));t['cost']+=cost
+        if v is None:t['missing']+=1
+        else:t['value']+=v
+        rows.append({**h,'state':r.get('state','not_monitored'),'quote':q if h['currency']=='USD' else None,'value':v,'pnl':v-cost if v is not None else None})
+    return dict(rows=rows,totals=totals)
