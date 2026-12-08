@@ -1,3 +1,27 @@
+# TradeIntel AI V7.8.3 — Autonomous Simulator 2.0
+
+**Upgrade baseline: V7.8.2.1.** Virtual execution only; no broker orders or OpenAI requests are introduced.
+
+## Deployment
+Back up the Railway SQLite volume before upgrading. Replace `app.py`, `index.html`, `simulator.py`, `realtime.py`, and `README.md`; add `test_simulator_live.py` and `browser_simulator_smoke.py`. Commit together. Existing Dockerfile and requirements remain unchanged and already copy the modified runtime modules. No new environment variables or services. `sim_day_risk` and an equity-history index are created automatically; existing records are preserved. Verify `/version` reports `7.8.3`.
+
+## Using the simulator
+1. Set Resources to Economy or Active; ensure Twelve Data historical access and an eligible enabled Finnhub or Alpaca stream. Configure sufficient shared background capacity under Resources (default five, maximum ten). New live simulation sessions authorize their own background subscriptions even if general background monitoring is off. Held simulator stocks are prioritized, then alert stocks, remaining simulator stocks, portfolio and discovery. Capacity or provider constraints may leave some symbols unmonitored; inspect Resources and the simulator feed status.
+2. Finish any existing legacy session if you want a new live session (finishing does not liquidate remaining virtual positions). Existing sessions retain the original scheduled strategy and execution mode. Create a new session with one to five distinct supported US symbols, virtual capital, duration, entry analysis interval, risk, allocation, fees and slippage. Default capital $1,000, five sessions, 15-minute analysis, 1% risk, 20% allocation, 3% daily loss limit. Start explicitly authorizes paper trading. Pause suspends both entries and exits; finish freezes the session. Resume restores monitoring, not any missed fills. Active sessions and positions persist through restarts.
+3. Entry analysis continues to use completed Twelve Data hourly candles and the established local breakout strategy. It is scheduled (5–60 minutes), not run for every tick. New entries require a fresh shared live USD observation (maximum 30 seconds), a new completed analysis bar, existing signal confirmation, current price range and stop/target validation, available cash, no stale held marks, and estimated net 2:1 reward/risk after configured costs. If no initial live data arrives, the worker retries the feed check in about 15 seconds without fetching history. No REST quote fallback for new live sessions.
+4. Protective stops and targets are checked against each eligible accepted event for held stocks in the regular US session. Ordinary held marks are throttled to two seconds, with equity history sampled no more often than about 30 seconds for ordinary marks (scheduled analyses and orders also record equity). Estimated fills use observed prices adjusted for slippage and fees; a gap can cause a worse fill than the configured stop. The daily entry-loss guard uses observed marked equity and a baseline at the first eligible observation of the US trading day, persists the halt for that day, and does not block protective exits. It is not a guaranteed maximum loss. Drawdown is sampled, not tick-complete.
+5. The Simulator tab has the approved workspace arrangement: configuration and controls, four account cards, equity curve, stock monitoring, per-stock last-evaluation checklist, risk panel, positions, scrollable journal, and four performance cards. Prediction validation and prior benchmark statistics remain under additional statistics. Export preserves original evidence. The UI polls local report data every five seconds while visible. Live feed price and last technical decision are separate timestamps; entry checklist is the most recent scheduled evaluation, not a tick-by-tick technical analysis.
+
+## Verification
+- 108 Python unit tests (94 baseline + 14 new live simulator tests); 11 existing JavaScript chart-core tests passed locally.
+- Authenticated API smoke: unauthorized access blocked, login, mode configuration, create/start/report/pause/finish and shared monitoring demand with mocked market availability; no upstream connections.
+- Offline Chromium desktop and 390px mobile UI smoke with synthetic API fixtures; no browser errors. Screenshots are illustrative test sessions, not real trading performance. Physical iPhone, Railway build/resource measurements, Finnhub/Alpaca production events and notification delivery are not verified.
+
+## Limitations
+Live streaming is restricted to regular US sessions; extended hours remain advisory. Feed coverage, provider switches, connection gaps and bounded event queues may miss trades; live fills are estimates and not exchange execution. In-memory event caches rebuild from persisted positions at startup. No automatic historical gap repair, chart trade markers, multiple strategies, or advanced prediction-validation engine in this release. Existing TradingView runtime validation remains pending. Existing providers, appearance themes, sidebar, navigation and other tabs are retained. The next planned release is V7.8.4 Multi-Strategy Intelligence. Historical release notes follow below.
+
+---
+
 # V7.7 — Personalised Workspace Edition
 
 Upgrade from V7.6.1: replace `index.html`, `app.py`, and `README.md` in one commit. Existing SQLite database, simulator and provider settings remain unchanged. Verify `/version` returns `7.7.0`. No new dependencies or Railway variables. Back up the persistent volume first.
@@ -332,3 +356,29 @@ build environment: actual Lightweight Charts runtime and Docker image build
 were NOT verified. Validate Railway build logs, chart attribution, real feed
 coverage, desktop and physical iPhone, and gap behaviour during active markets.
 No credentials, production database or live orders are included.
+
+## V7.8.2 — Full Real-Time Integration (initial release)
+
+Upgrade from V7.8.1.3: replace app.py, index.html, live_stream.py, Dockerfile, README.md; add realtime.py, test_realtime.py, browser_realtime_smoke.py. Commit together. No new dependencies, API credentials, Railway service, or SQL schema migrations. Existing config table stores monitoring preferences. Back up the production SQLite volume before upgrading; these ZIPs contain source only.
+
+### Activation
+1. Deploy the complete patch and verify /version reports 7.8.2.
+2. Resources → Configuration: choose Economy or Active and enable Automatic price alerts if wanted. Save.
+3. Resources → Providers: locate Real-time monitoring centre, enable background monitoring, select USD portfolio and/or Discover monitoring, and save. Default disabled; default cap five, configurable 1–10. Discover also needs its existing automatic-discovery and resource permissions.
+4. Test during regular US market hours. Use explicit US exchanges and verify fresh observed trades for each symbol. Alerts require an initial baseline and a subsequent threshold crossing. Do not interpret missing or stale trades as evidence a threshold was never crossed. Test notification delivery separately.
+5. Check queue drops, notification drops, monitored symbols, feed source, freshness and Railway CPU/RAM. Disable background monitoring to return to existing periodic REST alert monitoring. Development mode blocks background activity; a policy cache may delay event processing shutdown by up to about one second, reconciliation releases subscriptions on the next cycle (nominally five seconds).
+
+### Scope and constraints
+- Shared existing Finnhub/Alpaca upstream subscriptions; no additional REST calls for background live monitoring. A bounded 4096-event in-memory queue receives individually accepted non-out-of-order observations. Reconciliation prioritises alerts, then USD holdings, then cached bullish discovery candidates, within cap and existing provider capacity. Stale or unavailable observations never count as fresh portfolio valuations. Alerts establish a new baseline on provider change, reconnect, extended gap or detected overflow; brief crossings can be missed during outages, queue overflow or provider gaps. No guarantee of exchange-complete tick coverage. Background provider selection is sticky within the monitoring engine; foreground charts may independently select a different valid feed. No broker orders.
+- While background monitoring is enabled, eligible US price alerts are exclusively handled by the live engine. Those outside the cap or without live feed coverage do not silently fall back to REST. Non-US/unsupported alerts retain the existing REST path. Regular US session only; unsupported exchange calendars are not monitored. Alerts need existing resource permission. Portfolio groups currencies separately and marks incomplete totals. Existing manual portfolio quote refresh remains available. Discover updates prices of shortlisted candidates only, not their technical signals. Simulator rules/data inputs and historical analysis remain unchanged; integration with simulator execution is deferred to V7.8.3.
+- Alert events persist in SQLite; push/Telegram delivery uses a bounded in-memory notification queue (128), not a durable outbox. Delivery can fail or be lost on restart; event history remains. Notifications are not guaranteed. Background subscriptions/observations reset on server restart and are restored from saved preferences/holdings/alerts. Existing native chart remains available; TradingView runtime still requires deployment validation.
+- UI reads local monitoring snapshots every three seconds on relevant visible tabs. No new paid API subscriptions or OpenAI calls. Actual hosting load is unmeasured; SQLite writes on threshold transitions and coalesced same-side observations may still be substantial for active alerts. No production or actual market tests performed. Single-process deployment required as before.
+- Local tests: 87 Python unit tests (77 previous, 10 new), 11 existing JS chart-core tests, authenticated TestClient smoke, offline Chromium chart and monitoring smoke with synthetic API/stream fixtures. Not a substitute for Railway build, real provider, physical iPhone or push delivery tests.
+
+## V7.8.2.1 — Market session clock update (2026-12-08)
+
+The regular-session calendar is unchanged: Nasdaq/NYSE 09:30–16:00 America/New_York, and Indian equity sessions use their exchange calendars. The Nasdaq clock now includes an advisory for the extended schedule effective 2026-12-06: overnight 21:00–03:55 ET (next trading date), pre-market 04:00–09:30 ET and after-hours 16:00–20:00 ET. The display converts timestamps to Asia/Kolkata and preserves the regular-session countdown. Weekends and holidays use the existing XNAS calendar; special extended-session schedules are not guaranteed and shortened regular sessions are excluded from the advisory. This is a scheduled-hours estimate, not a live exchange status feed or a provider entitlement check.
+
+Background subscriptions, alerts, and simulator policies remain regular-session only. No new API requests, credentials, dependencies, database migrations or paid subscriptions. This patch does not activate or validate extended-hour market data. Nasdaq source: https://www.nasdaqtrader.com/TraderNews.aspx?id=ETA2026-72 .
+
+Upgrade from V7.8.2 by replacing app.py, index.html and README.md; optionally keep test_market_sessions.py for local regression tests. Run `python -m unittest discover` and `node test_pro_chart.js` locally. Production browser and provider testing remain pending.
