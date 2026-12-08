@@ -60,6 +60,10 @@ with sync_playwright() as p:
     page.screenshot(path=str(root/'simulator_mobile.png'),full_page=True)
     page.evaluate('simResponse=readyFixture');page.locator('#simRefresh').click();page.wait_for_timeout(500);assert page.locator('#simSetup').is_visible();assert page.locator('#simCapital').input_value()=='1000'
     page.locator('#simCapital').fill('200');assert '$200.00' in page.locator('#simSummary').inner_text()
+    page.locator('#simProfile784').select_option('Aggressive');assert '5 minutes' in page.locator('#simProfileInfo784').inner_text();assert page.locator('#simRisk').input_value()=='2'
+    page.locator('#simStrategies784 input[value="Breakout"]').uncheck();assert page.locator('#simStrategies784 input:checked').count()==3
+    page.locator('#simProfile784').select_option('Balanced');page.locator('#simStrategies784 input[value="Breakout"]').check()
+    assert page.locator('#simStrategyStats784').is_visible();assert page.locator('#simRejections784').is_visible()
     page.evaluate("window.scrollTo(0,0)");page.screenshot(path=str(root/'simulator_mobile_setup.png'),full_page=True)
     print('Browser errors:',errors);assert not errors,errors
     print('Simulator UI smoke passed with synthetic API fixtures');browser.close()
