@@ -18,9 +18,9 @@ from fastapi import Request
 from fastapi.responses import RedirectResponse, JSONResponse, Response
 from urllib.parse import parse_qs
 COOKIE = 'tradeintel_session'
-RELEASE = '7.8.3'
+RELEASE = '7.8.4'
 PUBLIC = {'/version','/login','/sw.js','/manifest.json','/icon.svg','/app-icon/192.png','/app-icon/512.png'}
-LOGIN_HTML = """<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>TradeIntel AI · Sign in</title><link rel="manifest" href="/manifest.json"><link rel="apple-touch-icon" href="/app-icon/192.png"><style> *{box-sizing:border-box}body{margin:0;min-height:100dvh;display:grid;place-items:center;background:radial-gradient(ellipse at top left,#392b65,transparent 70%),#0c1423;color:#eaf0ff;font:16px system-ui;padding:24px}main{width:min(100%,420px);padding:30px;border:1px solid #485578;border-radius:24px;background:#172237;box-shadow:0 20px 80px #0005}img{width:68px;border-radius:18px}h1{letter-spacing:-1px;margin:12px 0}h1 span{color:#73e5b6}p{color:#aebbd0;line-height:1.5}label{display:block;margin:16px 0 6px}input:not([type=checkbox]){width:100%;padding:14px;border:1px solid #536180;background:#101a2a;color:white;border-radius:10px;font:inherit}button{width:100%;padding:15px;border:0;border-radius:10px;background:#7760d5;color:white;font:600 16px system-ui;margin-top:20px}small{color:#aebbd0}.error{color:#ff9ab0}</style></head><body><main><img src="/app-icon/192.png" alt=""><h1>TradeIntel <span>AI</span></h1><small>MARKET TERMINAL / V7.8.3</small><h2>Welcome back</h2><p>Sign in to your private trading dashboard.</p>ERROR_PLACEHOLDER<form method="post" action="/login"><label for="user">Username</label><input id="user" name="username" value="trader" autocomplete="username" required><label for="pass">Password</label><input id="pass" name="password" type="password" autocomplete="current-password" required><label><input type="checkbox" name="remember" value="yes" checked> Keep me signed in</label><button type="submit">Sign in</button></form><p><small>Private access · HTTPS session</small></p></main></body></html>"""
+LOGIN_HTML = """<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>TradeIntel AI · Sign in</title><link rel="manifest" href="/manifest.json"><link rel="apple-touch-icon" href="/app-icon/192.png"><style> *{box-sizing:border-box}body{margin:0;min-height:100dvh;display:grid;place-items:center;background:radial-gradient(ellipse at top left,#392b65,transparent 70%),#0c1423;color:#eaf0ff;font:16px system-ui;padding:24px}main{width:min(100%,420px);padding:30px;border:1px solid #485578;border-radius:24px;background:#172237;box-shadow:0 20px 80px #0005}img{width:68px;border-radius:18px}h1{letter-spacing:-1px;margin:12px 0}h1 span{color:#73e5b6}p{color:#aebbd0;line-height:1.5}label{display:block;margin:16px 0 6px}input:not([type=checkbox]){width:100%;padding:14px;border:1px solid #536180;background:#101a2a;color:white;border-radius:10px;font:inherit}button{width:100%;padding:15px;border:0;border-radius:10px;background:#7760d5;color:white;font:600 16px system-ui;margin-top:20px}small{color:#aebbd0}.error{color:#ff9ab0}</style></head><body><main><img src="/app-icon/192.png" alt=""><h1>TradeIntel <span>AI</span></h1><small>MARKET TERMINAL / V7.8.4</small><h2>Welcome back</h2><p>Sign in to your private trading dashboard.</p>ERROR_PLACEHOLDER<form method="post" action="/login"><label for="user">Username</label><input id="user" name="username" value="trader" autocomplete="username" required><label for="pass">Password</label><input id="pass" name="password" type="password" autocomplete="current-password" required><label><input type="checkbox" name="remember" value="yes" checked> Keep me signed in</label><button type="submit">Sign in</button></form><p><small>Private access · HTTPS session</small></p></main></body></html>"""
 def password_tag():
     return hashlib.sha256(('tradeintel-password:'+os.getenv('APP_PASSWORD','')).encode()).hexdigest()
 def token_hash(token):return hashlib.sha256(token.encode()).hexdigest()
@@ -778,6 +778,14 @@ def nearby_plan(rows, a, p, horizon='swing'):
     sell_now='REASSESS' if a.get('trend')=='Bearish' or p<a.get('support',0) else 'MONITOR'
     return {'price':p,'bar':a.get('bar'),'buy_now':buy_now,'sell_now':sell_now,'reason':reason,'sell_reason':'Weak trend or prior support failure; review existing holdings.' if sell_now=='REASSESS' else 'No confirmed broad exit signal; review your own cost basis and risk tolerance.','buy':buy,'risk':risk,'profit':profit or buy,'rr':rr,'current_rr':current_rr,'major':trade_plan(a),'max_distance_pct':distance/p*100,'strategy':'Local breakout / support watch','patterns':a.get('patterns',[])}
 
+from strategies import evaluate as evaluate_strategies, PROFILES, NAMES
+
+def adaptive_plan(rows,a,p,horizon,profile="Balanced",enabled=NAMES,adaptive=True):
+    old=nearby_plan(rows,a,p,horizon)
+    if old.get("buy_now")=="UNAVAILABLE":return old
+    plan=evaluate_strategies(rows[:-1],a,p,profile,enabled,adaptive)
+    return {**old,**plan}
+
 class NearbyQuery(Query):
     horizon:str='swing'
 @app.post('/api/nearby-plan')
@@ -788,7 +796,10 @@ def nearby_endpoint(q:NearbyQuery):
         rows,meta=fetch(check_symbol(q.symbol),q.exchange,intervals[q.horizon]);a=timeframe_analysis(rows); quoted=quote(q.symbol,q.exchange)
         if meta.get('currency') and quoted.get('currency') and meta['currency']!=quoted['currency']:raise ValueError('Quote and chart currency mismatch')
         if quoted.get('cache_stale'):raise ValueError('Fresh quote unavailable; nearby plan paused')
-        d=nearby_plan(rows,a,quoted.get('price'),q.horizon);from visual import roadmap;d['roadmap']=roadmap(rows,a,quoted.get('price'),q.horizon);d.update(interval=intervals[q.horizon],quote_time=quoted.get('datetime'),currency=quoted.get('currency'));return d
+        d=adaptive_plan(rows,a,quoted.get('price'),q.horizon);
+        if d.get('buy_now')=='BUY WATCH' and (market_clock(q.exchange,q.symbol).get('state') not in ('open','continuous') or not isinstance(quoted.get('timestamp'),(int,float)) or not 0<=time.time()-quoted['timestamp']<=180):
+            d['buy_now']='WAIT';d['reason']='Setup detected, but market session or fresh quote is unavailable; research only.'
+        from visual import roadmap;d['roadmap']=roadmap(rows,a,quoted.get('price'),q.horizon);d.update(interval=intervals[q.horizon],quote_time=quoted.get('datetime'),currency=quoted.get('currency'));return d
     except ValueError as e:raise HTTPException(400,str(e))
     except Exception:raise HTTPException(400,'Nearby analysis unavailable; check data plan and selected timeframe.')
 
@@ -831,20 +842,27 @@ def company_news(q:Query):
 from simulator import Simulator
 from datetime import datetime, timezone
 
-def sim_analysis(symbol,exchange,price,stamp):
-    rows,meta=fetch(symbol,exchange,'1h')
-    if len(rows)<61 or meta.get('currency')!='USD':raise ValueError('Insufficient USD hourly candles')
+def sim_analysis(symbol,exchange,price,stamp,config=None):
+    profile=(config or {}).get('profile'); interval=PROFILES[profile]['interval'] if profile else '1h'
+    seconds={'1h':3600,'15min':900,'5min':300}[interval]
+    rows,meta=fetch(symbol,exchange,interval)
+    if len(rows)<61 or meta.get('currency')!='USD':raise ValueError('Insufficient USD completed candles')
     if meta.get('symbol') and str(meta['symbol']).upper()!=symbol:raise ValueError('Historical instrument mismatch')
     if meta.get('exchange') and str(meta['exchange']).upper()!=exchange:raise ValueError('Historical exchange mismatch')
     if any(not all(math.isfinite(r[k]) and r[k]>0 for k in ('open','high','low','close')) or not math.isfinite(r['volume']) or r['volume']<0 or r['low']>min(r['open'],r['close']) or r['high']<max(r['open'],r['close']) for r in rows):raise ValueError('Invalid historical OHLCV data')
     # Provider timestamps are exchange-local unless explicitly timezone-aware.
     bar=pd.Timestamp(rows[-2]['time']); bar=bar.tz_localize(meta.get('exchange_timezone') or 'America/New_York') if bar.tzinfo is None else bar
-    age=stamp-bar.timestamp()-3600
+    age=stamp-bar.timestamp()-seconds
     session=market_clock(exchange,symbol); op=datetime.fromisoformat(session['start']).timestamp() if session.get('state')=='open' else stamp
-    if age<0 or age>4*86400 or (stamp-op>=7200 and age>7200):raise ValueError('Completed candle timestamp unavailable or stale')
+    if age<0 or age>4*86400 or (stamp-op>=2*seconds and age>2*seconds):raise ValueError('Completed candle timestamp unavailable or stale')
     a=timeframe_analysis(rows); d=nearby_plan(rows,a,price,'swing')
     from visual import roadmap
     d.update(roadmap=roadmap(rows,a,price,'swing'),technical=a,interval='1h',entry_floor=rows[-2]['close'],entry_ceiling=rows[-2]['close']+.25*(a.get('atr') or 0),checklist={'Bullish trend':a.get('trend')=='Bullish','RSI in range':50<(a.get('rsi') or 0)<75,'Volume confirmation':(a.get('relative_volume') or 0)>=1.5,'Breakout confirmed':rows[-2]['close']>max(r['high'] for r in rows[-7:-2]),'Observed reward/risk ≥ 2':(d.get('current_rr') or 0)>=2,'Price near confirmation':rows[-2]['close']<=price<=rows[-2]['close']+.25*(a.get('atr') or 0)})
+    if profile:
+        d.update(adaptive_plan(rows,a,price,'intraday',profile,config['strategies'],config.get('adaptive',True)))
+        d['interval']=interval
+        if bar.timestamp()<op:
+            d['buy_now']='WAIT';d['reason']='Waiting for first completed candle of the regular session'
     return d
 
 def sim_deadline(days):
@@ -866,6 +884,9 @@ class SimConfig(BaseModel):
     daily_loss_pct:float=Field(default=3,gt=0,le=20)
     fee:float=Field(default=.05,ge=0,le=10)
     slippage_bps:float=Field(default=10,ge=0,le=100)
+    profile:str="Balanced"
+    strategies:list[str]=Field(default_factory=lambda:list(NAMES),min_length=1,max_length=4)
+    adaptive:bool=True
 class SimControl(BaseModel):
     action:str
 @app.get('/api/simulator')
@@ -881,6 +902,7 @@ def sim_report(session_id:int|None=None,full:bool=False):
 def sim_create(q:SimConfig):
     try:
         cfg=q.model_dump(); cfg['execution_mode']='live'; seen=set()
+        if cfg['profile'] not in PROFILES or any(x not in NAMES for x in cfg['strategies']) or len(set(cfg['strategies']))!=len(cfg['strategies']):raise ValueError('Invalid strategy configuration')
         for item in cfg['stocks']:
             item['symbol']=check_symbol(item['symbol']); item['exchange']=item['exchange'].strip().upper()
             if item['exchange'] not in ('NASDAQ','NYSE','NYSE ARCA') or not eligible(item['symbol'],item['exchange']) or item['symbol'] in seen:raise ValueError('Choose distinct US symbols with explicit supported exchanges')
