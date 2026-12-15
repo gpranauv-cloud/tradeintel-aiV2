@@ -18,7 +18,7 @@ from fastapi import Request
 from fastapi.responses import RedirectResponse, JSONResponse, Response
 from urllib.parse import parse_qs
 COOKIE = 'tradeintel_session'
-RELEASE = '7.8.6'
+RELEASE = '8.0.0'
 PUBLIC = {'/version','/login','/sw.js','/manifest.json','/icon.svg','/app-icon/192.png','/app-icon/512.png'}
 LOGIN_HTML = """<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>TradeIntel AI · Sign in</title><link rel="manifest" href="/manifest.json"><link rel="apple-touch-icon" href="/app-icon/192.png"><style> *{box-sizing:border-box}body{margin:0;min-height:100dvh;display:grid;place-items:center;background:radial-gradient(ellipse at top left,#392b65,transparent 70%),#0c1423;color:#eaf0ff;font:16px system-ui;padding:24px}main{width:min(100%,420px);padding:30px;border:1px solid #485578;border-radius:24px;background:#172237;box-shadow:0 20px 80px #0005}img{width:68px;border-radius:18px}h1{letter-spacing:-1px;margin:12px 0}h1 span{color:#73e5b6}p{color:#aebbd0;line-height:1.5}label{display:block;margin:16px 0 6px}input:not([type=checkbox]){width:100%;padding:14px;border:1px solid #536180;background:#101a2a;color:white;border-radius:10px;font:inherit}button{width:100%;padding:15px;border:0;border-radius:10px;background:#7760d5;color:white;font:600 16px system-ui;margin-top:20px}small{color:#aebbd0}.error{color:#ff9ab0}</style></head><body><main><img src="/app-icon/192.png" alt=""><h1>TradeIntel <span>AI</span></h1><small>MARKET TERMINAL / V7.8.6</small><h2>Welcome back</h2><p>Sign in to your private trading dashboard.</p>ERROR_PLACEHOLDER<form method="post" action="/login"><label for="user">Username</label><input id="user" name="username" value="trader" autocomplete="username" required><label for="pass">Password</label><input id="pass" name="password" type="password" autocomplete="current-password" required><label><input type="checkbox" name="remember" value="yes" checked> Keep me signed in</label><button type="submit">Sign in</button></form><p><small>Private access · HTTPS session</small></p></main></body></html>"""
 def password_tag():
@@ -527,6 +527,8 @@ def init():
         c.execute('CREATE TABLE IF NOT EXISTS price_alerts(id INTEGER PRIMARY KEY, symbol TEXT NOT NULL, exchange TEXT NOT NULL, direction TEXT NOT NULL, target REAL NOT NULL, purpose TEXT NOT NULL, repeat INTEGER NOT NULL, enabled INTEGER NOT NULL DEFAULT 1, last_price REAL, last_quote TEXT, checked TEXT, error TEXT, fired INTEGER NOT NULL DEFAULT 0)')
 
     precision_init()
+    import paper_ticket
+    with closing(db()) as c,c:paper_ticket.init(c)
 
 def setting(key,default):
     with db() as c:r=c.execute('SELECT value FROM config WHERE key=?',(key,)).fetchone()
@@ -845,6 +847,21 @@ from simulator import Simulator
 from datetime import datetime, timezone
 
 def sim_analysis(symbol,exchange,price,stamp,config=None):
+    if (config or {}).get("exploration"):
+        import exploration
+        session=market_clock(exchange,symbol)
+        try:
+            rows,meta=fetch(symbol,exchange,"5min")
+            a=exploration.evaluate(rows,meta,session,time.time(),symbol,exchange,price);a['history_source']='Twelve Data 5-minute OHLCV';return a
+        except ValueError as original:
+            # No additional external call: one existing active stream, observed-only bars.
+            provider=realtime.active.get((symbol,exchange))
+            if provider not in data_engine.streams or not data_engine.allowed(provider):raise original
+            snap=data_engine.streams[provider].snapshot(symbol,300)
+            if snap.get('state')!='receiving':raise original
+            try:
+                a=exploration.evaluate_observed(snap.get('candles',[]),session,time.time(),symbol,exchange,price);a['history_source']=provider+' observed-only 5-minute candles (partial market)';return a
+            except ValueError as exc:raise ValueError(str(original)[:120]+'; observed fallback: '+str(exc)[:120]) from None
     if (config or {}).get('precision'):
         plan=precision_prepare(symbol,exchange,config.get('precision_mode','Intraday'),config['profile'],config['strategies'],config.get('adaptive',True))
         return {'_precision_plan':plan}
@@ -904,6 +921,7 @@ class SimConfig(BaseModel):
     arena:bool=False
     arena_benchmark:bool=True
     validation:bool=True
+    exploration:bool=False
     precision:bool=False
     precision_mode:str="Intraday"
 class SimControl(BaseModel):
@@ -921,6 +939,9 @@ def sim_report(session_id:int|None=None,full:bool=False):
 def sim_create(q:SimConfig):
     try:
         cfg=q.model_dump(); cfg['execution_mode']='live'; seen=set()
+        if cfg['exploration']:
+            cfg.update(precision=False,arena=False,validation=False)
+            if cfg['risk_pct']>2 or cfg['allocation_pct']>30:raise ValueError('Exploration caps: 2% risk, 30% allocation')
         if cfg['precision_mode'] not in ('Scalping','Intraday'):raise ValueError('Precision simulator supports Scalping and Intraday')
         if cfg['interval']<5 and not cfg['precision']:raise ValueError('Legacy strategy interval must be at least five minutes')
         if cfg['profile'] not in PROFILES or any(x not in NAMES for x in cfg['strategies']) or len(set(cfg['strategies']))!=len(cfg['strategies']):raise ValueError('Invalid strategy configuration')
@@ -1084,6 +1105,7 @@ def rt_demand(include_overflow=False):
     sim_stocks=simulator.live_demand()
     for s,e,held in sim_stocks:
         if held:add(s,e,'Simulator')
+    for s,e,held in sim_stocks:add(s,e,'Simulator')
     with closing(db()) as c:
         if cfg['enabled'] and ac['alerts']:
             for r in c.execute('SELECT symbol,exchange FROM price_alerts WHERE enabled=1 ORDER BY id'):add(*r,'Alerts')
@@ -1189,6 +1211,9 @@ def precision_prepare(s,e,mode,profile='Balanced',strategies=NAMES,adaptive=True
     if mode not in precision.MODES or profile not in PROFILES:raise ValueError('Unsupported trading mode or profile')
     if session.get('state')!='open':raise ValueError('Regular market session closed; precision entry analysis is unavailable.')
     key=precision_key(s,e,mode,profile,strategies,adaptive)
+    with precision_lock:
+        cached=precision_cache.get(key)
+        if cached and cached['expires']>time.time()+15:return cached
     datasets={}
     # All requests are serialized/cached/budgeted by the original resource manager.
     # Fetch the short trigger last so the newest completed candle is used.
@@ -1367,3 +1392,35 @@ def precision_opportunities(mode:str='Intraday',profile:str='Balanced'):
         except ValueError:continue
     rank={'BUY NOW':0,'BUY ON BREAKOUT':1,'BUY ON DIP':1,'AVOID':2,'DATA UNAVAILABLE':3}
     return {'rows':sorted(rows,key=lambda r:rank.get(r['decision'],4)),'scope':'Prepared setups only; not a market-wide scanner. No upstream requests.'}
+
+# Signature manual paper ticket: independent of autonomous strategy records.
+class PaperTicketOrder(BaseModel):
+    symbol:str; exchange:str; side:str; quantity:int=Field(ge=1,le=1000000); order_type:str='Market'; limit:float|None=None; request_id:str=Field(min_length=8,max_length=80)
+
+@app.get('/api/paper-ticket')
+def paper_ticket_report():
+    import paper_ticket
+    with closing(db()) as c:return paper_ticket.report(c)
+
+@app.post('/api/paper-ticket')
+def paper_ticket_order(q:PaperTicketOrder):
+    import paper_ticket
+    try:
+        s,e,session=precision_market(q.symbol,q.exchange)
+        if arm.config()['mode']=='development':raise ValueError('Resource mode blocks paper fills')
+        return paper_ticket.execute(db,s,e,q.side,q.quantity,q.order_type,q.limit,q.request_id,precision_quote(s,e),session)
+    except ValueError as exc:raise HTTPException(400,str(exc))
+
+@app.get('/api/signature/summary')
+def signature_summary():
+    # Small cache-only dashboard response; avoids polling full simulator histories.
+    with closing(db()) as c:
+        watch=[dict(r) for r in c.execute('SELECT symbol,exchange,enabled FROM watch ORDER BY enabled DESC,symbol LIMIT 10')]
+        row=c.execute('SELECT id,state,cash,capital FROM sim_sessions WHERE parent_id IS NULL ORDER BY id DESC LIMIT 1').fetchone()
+        result=None
+        if row:
+            count,value=c.execute('SELECT COUNT(*),COALESCE(SUM(qty*mark),0) FROM sim_positions WHERE session=?',(row['id'],)).fetchone()
+            orders=c.execute('SELECT COUNT(*) FROM sim_orders WHERE session=?',(row['id'],)).fetchone()[0]
+            result=dict(row)|{'equity':row['cash']+value,'pnl':row['cash']+value-row['capital'],'positions':count,'orders':orders}
+    available={(r['symbol'],r['exchange']):r['quote'] for r in realtime.status()['rows'] if r['state']=='receiving'}
+    return {'watch':[dict(r,quote=available.get((r['symbol'],r['exchange']))) for r in watch],'simulator':result}
