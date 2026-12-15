@@ -7,7 +7,7 @@ from zoneinfo import ZoneInfo
 import validation
 import precision
 
-VERSION='7.8.6'
+VERSION='8.0.0'
 class Simulator:
     def __init__(self,db,market,quote,analysis,permitted,deadline=None):
         self.db=db; self.market=market; self.quote=quote; self.analysis=analysis; self.permitted=permitted; self.deadline=deadline; self.lock=threading.Lock(); self.live_quote=None; self.live_windows={}; self.execution_lock=threading.RLock(); self.live_holds={}; self.forecast_due={}; self.next_open=None; self.precision_plans={}; self.precision_attempts={}; self.precision_generation=0
@@ -22,6 +22,7 @@ CREATE TABLE IF NOT EXISTS sim_equity_history(id INTEGER PRIMARY KEY,session INT
 CREATE TABLE IF NOT EXISTS sim_reference(session INTEGER,symbol TEXT,first_price REAL,last_price REAL,stamp REAL,PRIMARY KEY(session,symbol));
 CREATE TABLE IF NOT EXISTS sim_day_risk(session INTEGER, day TEXT, baseline REAL, halted INTEGER DEFAULT 0, PRIMARY KEY(session,day));
 CREATE INDEX IF NOT EXISTS sim_equity_session_stamp ON sim_equity_history(session,stamp);
+CREATE TABLE IF NOT EXISTS sim_explore_state(session INTEGER,symbol TEXT,opened REAL,initial_risk REAL,peak REAL,PRIMARY KEY(session,symbol));
 CREATE TABLE IF NOT EXISTS sim_observations(session INTEGER,symbol TEXT,stamp REAL,bar TEXT,PRIMARY KEY(session,symbol));
 ''')
             if 'parent_id' not in {r[1] for r in c.execute('PRAGMA table_info(sim_sessions)')}:
@@ -92,7 +93,7 @@ CREATE TABLE IF NOT EXISTS sim_observations(session INTEGER,symbol TEXT,stamp RE
                 with self.execution_lock,closing(self.db()) as c,c:
                     validation.expire(c,sid,now);self.refresh_live_holds(c)
             with closing(self.db()) as c,c:c.execute("UPDATE sim_predictions SET outcome='Missed',evaluated=? WHERE (session=? OR session IN (SELECT id FROM sim_sessions WHERE parent_id=?)) AND outcome='Pending' AND due<?",(now,sid,sid,now-1080))
-            with closing(self.db()) as c,c:c.execute('UPDATE sim_sessions SET next_cycle=? WHERE id=?',(now+cfg['interval']*60,sid))
+            with closing(self.db()) as c,c:c.execute('UPDATE sim_sessions SET next_cycle=? WHERE id=?',(now+(min(cfg['interval'],1) if cfg.get('precision') else cfg['interval'])*60,sid))
             generation=self.precision_generation
             errors=[]; observed=0; open_count=0; attempted=0; fresh_count=0
             for item in cfg['stocks']:
@@ -133,8 +134,9 @@ CREATE TABLE IF NOT EXISTS sim_observations(session INTEGER,symbol TEXT,stamp RE
                             with self.execution_lock:self.precision_plans.pop((sid,sym,ex),None)
                         self.observe_group(sid,sym,q,a,cl);observed+=1
                 except Exception as exc:errors.append(sym+': '+str(exc)[:140])
-            if cfg.get('execution_mode')=='live' and open_count and not fresh_count and not attempted:
-                with closing(self.db()) as c,c:c.execute("UPDATE sim_sessions SET next_cycle=? WHERE id=? AND state='running'",(time.time()+15,sid))
+            if cfg.get('execution_mode')=='live' and open_count and not observed:
+                # Missing live observations retry promptly; data/API failures back off.
+                with closing(self.db()) as c,c:c.execute("UPDATE sim_sessions SET next_cycle=? WHERE id=? AND state='running'",(time.time()+(60 if attempted else 15),sid))
             self.note(sid,('; '.join(errors) if errors else (f'{observed} entry evaluations; waiting for next analysis cycle' if open_count else 'Regular market session closed or calendar unavailable; no requests made'))[:900])
         finally:self.lock.release()
     def observe_group(self,sid,sym,q,a,session_close):
@@ -152,6 +154,18 @@ CREATE TABLE IF NOT EXISTS sim_observations(session INTEGER,symbol TEXT,stamp RE
                 self.observe(child['id'],sym,q,plan,session_close,_conn=c,_now=now)
             c.commit();self.refresh_live_holds(c)
 
+    def exploration_exit(self,c,sid,sym,h,p,now):
+        state=c.execute('SELECT * FROM sim_explore_state WHERE session=? AND symbol=?',(sid,sym)).fetchone()
+        if not state:return None
+        peak=max(state['peak'],p);risk=state['initial_risk'];stop=h['stop']
+        if peak>=h['entry']+risk:
+            stop=max(stop,h['entry'],peak-risk)
+        c.execute('UPDATE sim_explore_state SET peak=? WHERE session=? AND symbol=?',(peak,sid,sym))
+        if stop>h['stop']:c.execute('UPDATE sim_positions SET stop=? WHERE session=? AND symbol=?',(stop,sid,sym))
+        if p<=stop:return 'Protective stop reached'
+        if p>=h['target']:return 'Profit target reached'
+        if now-state['opened']>=45*60 and p<h['entry']+.5*risk:return 'Exploration time exit: insufficient progress'
+        return None
     def observe(self,sid,sym,q,a,session_close,_conn=None,_now=None):
         p=float(q['price']); ts=float(q['timestamp']); now=time.time() if _now is None else _now
         with self.execution_lock,(closing(self.db()) if _conn is None else nullcontext(_conn)) as c,(c if _conn is None else nullcontext()):
@@ -183,15 +197,17 @@ CREATE TABLE IF NOT EXISTS sim_observations(session INTEGER,symbol TEXT,stamp RE
                 validation.issue(c,sid,sym,q,a,now,session_close,cfg.get('deadline'),next_open)
             from strategies import PROFILES
             min_rr=max(PROFILES[cfg['profile']]['rr'] if cfg.get('profile') else 2,a.get('min_rr') or 0) if cfg.get('precision') else PROFILES[cfg['profile']]['rr'] if cfg.get('profile') else 2
+            if cfg.get('exploration'):min_rr=1.0
             already_entered=bool(bar and any(json.loads(o['evidence']).get('analysis',{}).get('bar')==bar for o in c.execute("SELECT evidence FROM sim_orders WHERE session=? AND symbol=? AND side='BUY'",(sid,sym)))) if cfg.get('profile') else False
             cash=s['cash']; slip=cfg['slippage_bps']/10000; fee=cfg['fee']; action='WAIT'; reason=a.get('error') or a.get('reason') or 'No confirmed entry'; fill=qty=pnl=None
             if h:
                 c.execute('UPDATE sim_positions SET mark=?,stamp=? WHERE session=? AND symbol=?',(p,ts,sid,sym))
                 reason='Existing position: no exit condition'; action='HOLD'
                 technical_exit=not cfg.get('profile') and a.get('sell_now')=='REASSESS' and (not live or (a.get('technical',{}).get('trend')=='Bearish' or p<(a.get('technical',{}).get('support') or 0)))
-                if p<=h['stop'] or p>=h['target'] or technical_exit:
-                    action='SELL';reason='Protective stop reached' if p<=h['stop'] else 'Profit target reached' if p>=h['target'] else a.get('sell_reason','Technical exit signal')
-                    qty=h['qty'];fill=p*(1-slip); proceeds=qty*fill-fee;cash+=proceeds;pnl=proceeds-h['cost'];c.execute('DELETE FROM sim_positions WHERE session=? AND symbol=?',(sid,sym))
+                explore_exit=self.exploration_exit(c,sid,sym,h,p,now) if cfg.get('exploration') else None
+                if p<=h['stop'] or p>=h['target'] or technical_exit or explore_exit:
+                    action='SELL';reason=explore_exit or ('Protective stop reached' if p<=h['stop'] else 'Profit target reached' if p>=h['target'] else a.get('sell_reason','Technical exit signal'))
+                    qty=h['qty'];fill=p*(1-slip); proceeds=qty*fill-fee;cash+=proceeds;pnl=proceeds-h['cost'];c.execute('DELETE FROM sim_positions WHERE session=? AND symbol=?',(sid,sym));c.execute('DELETE FROM sim_explore_state WHERE session=? AND symbol=?',(sid,sym))
                     evidence=json.dumps({'quote':q,'analysis':a,'position':dict(h),'strategy_version':VERSION if live else '7.6.0'},allow_nan=False,default=str)
             elif live and daily['halted']:reason='Daily loss limit reached; new entries blocked'
             elif live and c.execute('SELECT 1 FROM sim_positions WHERE session=? AND stamp<?',(sid,now-30)).fetchone():reason='Existing position has a stale mark; new entries blocked'
@@ -205,6 +221,7 @@ CREATE TABLE IF NOT EXISTS sim_observations(session INTEGER,symbol TEXT,stamp RE
                     net_rr=((qty*(target*(1-slip)-fill)-2*fee)/(qty*(fill-risk*(1-slip))+2*fee)) if qty>0 else 0
                     if qty>0 and cost<=cash and (not live or net_rr>=min_rr):
                         action='BUY';reason=a['reason'];cash-=cost;c.execute('INSERT INTO sim_positions VALUES(?,?,?,?,?,?,?,?,?)',(sid,sym,qty,fill,cost,risk,target,p,ts))
+                        if cfg.get('exploration'):c.execute('INSERT OR REPLACE INTO sim_explore_state VALUES(?,?,?,?,?)',(sid,sym,now,fill-risk,max(fill,p)))
                     else:reason='Insufficient virtual cash, risk budget or net reward-to-risk after costs'
                 else:reason='Entry blocked: observed stop/target or reward-to-risk invalid after slippage'
             if cfg.get('profile') and already_entered and not h and not daily['halted']:reason='Already entered on this completed candle; waiting for a new candle'
@@ -298,6 +315,7 @@ CREATE TABLE IF NOT EXISTS sim_observations(session INTEGER,symbol TEXT,stamp RE
             h=c.execute('SELECT * FROM sim_positions WHERE session=? AND symbol=?',(sid,symbol)).fetchone()
             if not h or ts<h['stamp']:return
             reason='Protective stop reached' if p<=h['stop'] else 'Profit target reached' if p>=h['target'] else None
+            if cfg.get('exploration') and not reason:reason=self.exploration_exit(c,sid,symbol,h,p,now)
             # Check every eligible trade for an exit; throttle ordinary valuation writes.
             if not reason and ts-h['stamp']<2:return
             daily=self.day_risk(c,s,cfg,now);cash=s['cash']
@@ -305,7 +323,7 @@ CREATE TABLE IF NOT EXISTS sim_observations(session INTEGER,symbol TEXT,stamp RE
                 fill=p*(1-cfg['slippage_bps']/10000);fee=cfg['fee'];qty=h['qty'];proceeds=qty*fill-fee;cash+=proceeds;pnl=proceeds-h['cost']
                 buy=c.execute("SELECT evidence FROM sim_orders WHERE session=? AND symbol=? AND side='BUY' ORDER BY id DESC LIMIT 1",(sid,symbol)).fetchone(); entry_analysis=json.loads(buy['evidence']).get('analysis',{}) if buy else {}
                 evidence=json.dumps(dict(quote=q,position=dict(h),strategy_version=VERSION,execution='live observed trade',entry_strategy=entry_analysis.get('strategy','Legacy breakout')),allow_nan=False,default=str)
-                c.execute('DELETE FROM sim_positions WHERE session=? AND symbol=?',(sid,symbol))
+                c.execute('DELETE FROM sim_positions WHERE session=? AND symbol=?',(sid,symbol));c.execute('DELETE FROM sim_explore_state WHERE session=? AND symbol=?',(sid,symbol))
                 c.execute('INSERT INTO sim_orders(session,symbol,stamp,side,quote,fill,qty,fee,pnl,reason,evidence,version) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)',(sid,symbol,now,'SELL',p,fill,qty,fee,pnl,reason,evidence,VERSION))
                 c.execute('INSERT INTO sim_decisions(session,symbol,stamp,action,reason,evidence) VALUES(?,?,?,?,?,?)',(sid,symbol,now,'SELL',reason,evidence))
                 c.execute('UPDATE sim_sessions SET cash=? WHERE id=?',(cash,sid))
