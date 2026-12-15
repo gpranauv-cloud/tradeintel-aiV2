@@ -1,3 +1,22 @@
+# TradeIntel AI 8.0.0 — Signature Edition
+
+## Upgrade from V7.8.6
+Graphite & Sage is the default workspace. Nine navigation tabs, retained professional charts, compact Overview with decision/chart/ticket and lower news/watchlist/session sections, responsive mobile, editorial cached news with original links and local bookmarks. All twelve legacy palettes remain available, plus four professional palettes. Backtest remains internal. Existing application components are integrated rather than replaced with the synthetic design prototype.
+
+### Deployment
+Back up the persistent SQLite database before deployment. Copy every patch file to the repository root and commit together (especially Dockerfile and the new Python modules). Alternatively use the full source package. Keep existing Railway variables and /data volume. No new API subscriptions or environment variables required. New tables are created on initialization. Do not delete the existing database.
+
+### Experimental Exploration simulator
+Finish the previous session and create a new one with Exploration enabled. Default setup uses five-minute evaluation, 2% virtual risk, 30% allocation cap, 3% daily loss limit; begin with one or two US symbols to limit data usage. This mode uses completed five-minute candles, broader momentum/recovery setups, a 1.0 minimum net reward/risk, and volatility-based targets. It requires fresh observed trades, valid volume and risk/cash checks. When historical requests fail, it may use at least 24 contiguous completed observed five-minute bars from the current session, clearly identified as partial coverage. Trailing and time-based exits are experimental. Arena and multi-horizon validation are disabled for Exploration sessions; existing records are preserved. Paper only; no guarantee of trades, profit or accurate predictions. Existing precision-mode sessions use more frequent plan renewal, subject to quotas. Selected workspace auto-renew runs only while visible after setup analysis; errors back off.
+
+### Manual paper ticket and news
+The manual virtual account is separate from both autonomous simulation and tracked real holdings. Starts at $1,000, whole-share long-only, regular market hours, fresh USD observed quote, $0.05 fee and 10 bps slippage. Market and immediately executable limit simulations only; no resting orders. No brokerage execution. Valuation uses last simulated fills, not live equity. News uses provider-cached articles or explicit refresh; publisher images only if supplied, no fabricated sentiment. Upcoming event feed is not connected. Setup quality is rule completion, not win probability. Existing precision rules are not a trained forecast model.
+
+### Validation and limitations
+160 Python unit tests and 11 chart-core JavaScript tests passed locally. Browser smoke passed with synthetic fixtures for all nine tabs, four simulator views, a BUY NOW setup, news bookmark/filter and mobile overflow. Browser screenshots use synthetic data and native chart fallback. Live provider coverage, live trade frequency, profitability, Railway Docker deployment and production device testing are unverified. Existing SQLite connection resource warnings may occur. Run `python -m unittest discover -q`, `node test_pro_chart.js`, and `python browser_signature_smoke.py` (Playwright and Chromium required for the last command).
+
+---
+
 # TradeIntel AI V7.8.5 — Intelligence Validation & Strategy Arena
 
 **Upgrade baseline: V7.8.4.** Paper trading only; no real brokerage orders, additional provider subscription or OpenAI calls.
