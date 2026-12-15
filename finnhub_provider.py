@@ -90,7 +90,7 @@ INSERT OR IGNORE INTO finn_config VALUES(1,1,300,30);''')
                         try: stamp=int(a.get('datetime',0));published=datetime.datetime.fromtimestamp(stamp,datetime.timezone.utc).isoformat()
                         except (ValueError,TypeError,OverflowError,OSError):continue
                         if stamp<=0 or stamp>now+60:continue
-                        seen.add(url);items.append(dict(title=title[:500],summary=str(a.get('summary',''))[:1500],source=str(a.get('source',''))[:120],url=url,published=published,stamp=stamp))
+                        seen.add(url);items.append(dict(title=title[:500],summary=str(a.get('summary',''))[:1500],source=str(a.get('source',''))[:120],url=url,published=published,stamp=stamp,image=str(a.get('image') or '')[:1000] if str(a.get('image') or '').startswith('https://') else None))
                     data={'items':sorted(items,key=lambda x:x['stamp'],reverse=True)[:20],'provider':'Finnhub'}
                 data['_arm_received']=time.time()
                 with closing(self.arm.db()) as c,c:
