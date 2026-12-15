@@ -18,9 +18,9 @@ from fastapi import Request
 from fastapi.responses import RedirectResponse, JSONResponse, Response
 from urllib.parse import parse_qs
 COOKIE = 'tradeintel_session'
-RELEASE = '7.8.4'
+RELEASE = '7.8.6'
 PUBLIC = {'/version','/login','/sw.js','/manifest.json','/icon.svg','/app-icon/192.png','/app-icon/512.png'}
-LOGIN_HTML = """<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>TradeIntel AI · Sign in</title><link rel="manifest" href="/manifest.json"><link rel="apple-touch-icon" href="/app-icon/192.png"><style> *{box-sizing:border-box}body{margin:0;min-height:100dvh;display:grid;place-items:center;background:radial-gradient(ellipse at top left,#392b65,transparent 70%),#0c1423;color:#eaf0ff;font:16px system-ui;padding:24px}main{width:min(100%,420px);padding:30px;border:1px solid #485578;border-radius:24px;background:#172237;box-shadow:0 20px 80px #0005}img{width:68px;border-radius:18px}h1{letter-spacing:-1px;margin:12px 0}h1 span{color:#73e5b6}p{color:#aebbd0;line-height:1.5}label{display:block;margin:16px 0 6px}input:not([type=checkbox]){width:100%;padding:14px;border:1px solid #536180;background:#101a2a;color:white;border-radius:10px;font:inherit}button{width:100%;padding:15px;border:0;border-radius:10px;background:#7760d5;color:white;font:600 16px system-ui;margin-top:20px}small{color:#aebbd0}.error{color:#ff9ab0}</style></head><body><main><img src="/app-icon/192.png" alt=""><h1>TradeIntel <span>AI</span></h1><small>MARKET TERMINAL / V7.8.4</small><h2>Welcome back</h2><p>Sign in to your private trading dashboard.</p>ERROR_PLACEHOLDER<form method="post" action="/login"><label for="user">Username</label><input id="user" name="username" value="trader" autocomplete="username" required><label for="pass">Password</label><input id="pass" name="password" type="password" autocomplete="current-password" required><label><input type="checkbox" name="remember" value="yes" checked> Keep me signed in</label><button type="submit">Sign in</button></form><p><small>Private access · HTTPS session</small></p></main></body></html>"""
+LOGIN_HTML = """<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>TradeIntel AI · Sign in</title><link rel="manifest" href="/manifest.json"><link rel="apple-touch-icon" href="/app-icon/192.png"><style> *{box-sizing:border-box}body{margin:0;min-height:100dvh;display:grid;place-items:center;background:radial-gradient(ellipse at top left,#392b65,transparent 70%),#0c1423;color:#eaf0ff;font:16px system-ui;padding:24px}main{width:min(100%,420px);padding:30px;border:1px solid #485578;border-radius:24px;background:#172237;box-shadow:0 20px 80px #0005}img{width:68px;border-radius:18px}h1{letter-spacing:-1px;margin:12px 0}h1 span{color:#73e5b6}p{color:#aebbd0;line-height:1.5}label{display:block;margin:16px 0 6px}input:not([type=checkbox]){width:100%;padding:14px;border:1px solid #536180;background:#101a2a;color:white;border-radius:10px;font:inherit}button{width:100%;padding:15px;border:0;border-radius:10px;background:#7760d5;color:white;font:600 16px system-ui;margin-top:20px}small{color:#aebbd0}.error{color:#ff9ab0}</style></head><body><main><img src="/app-icon/192.png" alt=""><h1>TradeIntel <span>AI</span></h1><small>MARKET TERMINAL / V7.8.6</small><h2>Welcome back</h2><p>Sign in to your private trading dashboard.</p>ERROR_PLACEHOLDER<form method="post" action="/login"><label for="user">Username</label><input id="user" name="username" value="trader" autocomplete="username" required><label for="pass">Password</label><input id="pass" name="password" type="password" autocomplete="current-password" required><label><input type="checkbox" name="remember" value="yes" checked> Keep me signed in</label><button type="submit">Sign in</button></form><p><small>Private access · HTTPS session</small></p></main></body></html>"""
 def password_tag():
     return hashlib.sha256(('tradeintel-password:'+os.getenv('APP_PASSWORD','')).encode()).hexdigest()
 def token_hash(token):return hashlib.sha256(token.encode()).hexdigest()
@@ -526,6 +526,8 @@ def init():
     with db() as c:
         c.execute('CREATE TABLE IF NOT EXISTS price_alerts(id INTEGER PRIMARY KEY, symbol TEXT NOT NULL, exchange TEXT NOT NULL, direction TEXT NOT NULL, target REAL NOT NULL, purpose TEXT NOT NULL, repeat INTEGER NOT NULL, enabled INTEGER NOT NULL DEFAULT 1, last_price REAL, last_quote TEXT, checked TEXT, error TEXT, fired INTEGER NOT NULL DEFAULT 0)')
 
+    precision_init()
+
 def setting(key,default):
     with db() as c:r=c.execute('SELECT value FROM config WHERE key=?',(key,)).fetchone()
     return r[0] if r else default
@@ -843,6 +845,9 @@ from simulator import Simulator
 from datetime import datetime, timezone
 
 def sim_analysis(symbol,exchange,price,stamp,config=None):
+    if (config or {}).get('precision'):
+        plan=precision_prepare(symbol,exchange,config.get('precision_mode','Intraday'),config['profile'],config['strategies'],config.get('adaptive',True))
+        return {'_precision_plan':plan}
     profile=(config or {}).get('profile'); interval=PROFILES[profile]['interval'] if profile else '1h'
     seconds={'1h':3600,'15min':900,'5min':300}[interval]
     rows,meta=fetch(symbol,exchange,interval)
@@ -861,6 +866,7 @@ def sim_analysis(symbol,exchange,price,stamp,config=None):
     if profile:
         d.update(adaptive_plan(rows,a,price,'intraday',profile,config['strategies'],config.get('adaptive',True)))
         d['interval']=interval
+        d['arena_eligible']=bar.timestamp()>=op
         if bar.timestamp()<op:
             d['buy_now']='WAIT';d['reason']='Waiting for first completed candle of the regular session'
     return d
@@ -872,12 +878,20 @@ def sim_deadline(days):
     return closes[days-1]
 
 simulator=Simulator(db,market_clock,lambda s,e:quote(s,e,require_finnhub=True),sim_analysis,lambda:arm.config()['mode'] in ('economy','active'),sim_deadline)
+@lru_cache(maxsize=64)
+def sim_next_open(close):
+    cal=calendar_for('XNYS');day=pd.Timestamp(close,unit='s',tz='UTC').normalize().tz_localize(None)
+    for label in cal.sessions_in_range(day,day+pd.Timedelta(days=14)):
+        stamp=cal.session_open(label).timestamp()
+        if stamp>close:return stamp
+    return None
+simulator.next_open=sim_next_open
 class SimStock(BaseModel):
     symbol:str; exchange:str
 class SimConfig(BaseModel):
     stocks:list[SimStock]=Field(min_length=1,max_length=5)
     capital:float=Field(default=1000,ge=10,le=1000000)
-    interval:int=Field(default=15,ge=5,le=60)
+    interval:int=Field(default=15,ge=1,le=60)
     days:int=Field(default=5,ge=1,le=30)
     allocation_pct:float=Field(default=20,gt=0,le=100)
     risk_pct:float=Field(default=1,gt=0,le=5)
@@ -887,6 +901,11 @@ class SimConfig(BaseModel):
     profile:str="Balanced"
     strategies:list[str]=Field(default_factory=lambda:list(NAMES),min_length=1,max_length=4)
     adaptive:bool=True
+    arena:bool=False
+    arena_benchmark:bool=True
+    validation:bool=True
+    precision:bool=False
+    precision_mode:str="Intraday"
 class SimControl(BaseModel):
     action:str
 @app.get('/api/simulator')
@@ -902,6 +921,8 @@ def sim_report(session_id:int|None=None,full:bool=False):
 def sim_create(q:SimConfig):
     try:
         cfg=q.model_dump(); cfg['execution_mode']='live'; seen=set()
+        if cfg['precision_mode'] not in ('Scalping','Intraday'):raise ValueError('Precision simulator supports Scalping and Intraday')
+        if cfg['interval']<5 and not cfg['precision']:raise ValueError('Legacy strategy interval must be at least five minutes')
         if cfg['profile'] not in PROFILES or any(x not in NAMES for x in cfg['strategies']) or len(set(cfg['strategies']))!=len(cfg['strategies']):raise ValueError('Invalid strategy configuration')
         for item in cfg['stocks']:
             item['symbol']=check_symbol(item['symbol']); item['exchange']=item['exchange'].strip().upper()
@@ -1066,6 +1087,7 @@ def rt_demand(include_overflow=False):
     with closing(db()) as c:
         if cfg['enabled'] and ac['alerts']:
             for r in c.execute('SELECT symbol,exchange FROM price_alerts WHERE enabled=1 ORDER BY id'):add(*r,'Alerts')
+        for s,e in precision_watch_demand():add(s,e,'Signals')
         for s,e,held in sim_stocks:add(s,e,'Simulator')
         if cfg['enabled'] and cfg['portfolio']:
             for r in c.execute("SELECT symbol,exchange FROM holdings WHERE currency='USD' ORDER BY id"):add(*r,'Portfolio')
@@ -1132,3 +1154,216 @@ def realtime_portfolio():
         else:t['value']+=v
         rows.append({**h,'state':r.get('state','not_monitored'),'quote':q if h['currency']=='USD' else None,'value':v,'pnl':v-cost if v is not None else None})
     return dict(rows=rows,totals=totals)
+
+# V7.8.6: explicit preparation of a multi-timeframe setup, then cache-only live decisions.
+# A plan is intentionally short-lived. No provider request is made by the GET or trade-event path.
+import precision
+from collections import OrderedDict
+precision_lock=threading.RLock()
+precision_cache=OrderedDict()
+precision_watches={}
+
+class PrecisionQuery(Query):
+    mode:str='Intraday'
+    profile:str='Balanced'
+
+class PrecisionEntryWatch(PrecisionQuery):
+    pass
+
+class PrecisionExitWatch(BaseModel):
+    holding_id:int
+    stop:float=Field(gt=0,le=1e12)
+    target:float=Field(gt=0,le=1e12)
+    trail_pct:float=Field(default=0,ge=0,le=20)
+
+def precision_key(s,e,mode,profile,strategies=NAMES,adaptive=True):
+    return (s,e,mode,profile,tuple(strategies),bool(adaptive))
+
+def precision_market(s,e):
+    s=check_symbol(s);e=e.strip().upper()
+    if not eligible(s,e):raise ValueError('Precision requires an explicit supported US exchange; select it in stock search.')
+    return s,e,market_clock(e,s)
+
+def precision_prepare(s,e,mode,profile='Balanced',strategies=NAMES,adaptive=True):
+    s,e,session=precision_market(s,e)
+    if mode not in precision.MODES or profile not in PROFILES:raise ValueError('Unsupported trading mode or profile')
+    if session.get('state')!='open':raise ValueError('Regular market session closed; precision entry analysis is unavailable.')
+    key=precision_key(s,e,mode,profile,strategies,adaptive)
+    datasets={}
+    # All requests are serialized/cached/budgeted by the original resource manager.
+    # Fetch the short trigger last so the newest completed candle is used.
+    frames=precision.frames_for(mode)
+    for f in frames[1:]+frames[:1]:datasets[f]=fetch(s,e,f)
+    if arm.config()['mode']=='development':raise ValueError('Resource mode blocks precision analysis')
+    now=time.time();session=market_clock(e,s)
+    plan=precision.prepare(datasets,mode,session,now,s,e,profile,strategies,adaptive)
+    with precision_lock:
+        precision_cache[key]=plan;precision_cache.move_to_end(key)
+        while len(precision_cache)>40:precision_cache.popitem(last=False)
+    return plan
+
+def precision_quote(s,e):
+    # Reuse only an existing foreground or background subscription; do not create a new one.
+    cfg=data_engine.config();preferred='Alpaca' if cfg['preference']=='Alpaca' else 'Finnhub'
+    names=[preferred]+([n for n in data_engine.streams if n!=preferred] if cfg['fallback'] or cfg['preference']=='Automatic' else [])
+    names=[n for n in names if data_engine.allowed(n) and s in data_engine.streams[n].refs]
+    if not names:return None
+    d=data_engine.snapshot(s,None,names,realtime.active.get((s,e)))
+    if d.get('state')!='receiving' or not d.get('tick'):return None
+    return {**d['tick'],'provider':d['provider'],'currency':'USD','feed':d.get('feed')}
+
+def precision_read(s,e,mode,profile):
+    s,e,session=precision_market(s,e)
+    if mode not in precision.MODES or profile not in PROFILES:raise ValueError('Unsupported trading mode or profile')
+    with precision_lock:plan=precision_cache.get(precision_key(s,e,mode,profile))
+    if not plan:return {'symbol':s,'exchange':e,'mode':mode,'decision':'AVOID' if session.get('state')=='closed' else 'DATA UNAVAILABLE','reason':'Regular market session closed.' if session.get('state')=='closed' else 'Prepare a precision setup to begin. No extra data requests are made until you choose Analyze.','fresh':False,'prepared':False}
+    allowed=arm.config()['mode']!='development'
+    return {**precision.decide(plan,precision_quote(s,e) if allowed else None,time.time(),session.get('state')=='open'),'prepared':True}
+
+@app.post('/api/precision')
+def precision_analyze(q:PrecisionQuery):
+    token=arm_source.set('nearby')
+    try:
+        precision_prepare(q.symbol,q.exchange,q.mode,q.profile)
+        return precision_read(q.symbol,q.exchange,q.mode,q.profile)
+    except ValueError as e:raise HTTPException(400,str(e))
+    except Exception:raise HTTPException(400,'Precision analysis unavailable; check timeframe entitlement and provider timestamps.')
+    finally:arm_source.reset(token)
+
+@app.get('/api/precision')
+def precision_status(symbol:str,exchange:str='',mode:str='Intraday',profile:str='Balanced'):
+    try:return precision_read(symbol,exchange,mode,profile)
+    except ValueError as e:raise HTTPException(400,str(e))
+
+# Persistent opt-in signal watches. No autonomous brokerage orders or invented fills.
+def precision_init():
+    with closing(db()) as c,c:
+        c.execute('''CREATE TABLE IF NOT EXISTS precision_watches(id INTEGER PRIMARY KEY, symbol TEXT NOT NULL, exchange TEXT NOT NULL, kind TEXT NOT NULL, data TEXT NOT NULL, state TEXT NOT NULL, created REAL NOT NULL, expires REAL, last_stamp REAL, provider TEXT, peak REAL, outcome TEXT)''')
+    precision_load_watches()
+
+def precision_load_watches():
+    with precision_lock,closing(db()) as c,c:
+        c.execute("UPDATE precision_watches SET state='expired' WHERE state='armed' AND expires IS NOT NULL AND expires<=?",(time.time(),))
+        precision_watches.clear()
+        for r in c.execute("SELECT * FROM precision_watches WHERE state='armed'"):
+            row=dict(r);row['data']=json.loads(row['data']);precision_watches[row['id']]=row
+
+def precision_watch_policy():
+    return rt_config()['enabled'] and arm.config()['alerts'] and arm.config()['mode'] in ('economy','active')
+
+def precision_watch_demand():
+    if not precision_watch_policy():return []
+    with precision_lock:
+        return [(r['symbol'],r['exchange']) for r in precision_watches.values() if r['expires'] is None or r['expires']>time.time()]
+
+def precision_add_watch(s,e,kind,data,expires=None):
+    if not precision_watch_policy():raise ValueError('Enable background monitoring, automatic price alerts, and Economy or Active mode in Resources.')
+    with precision_lock,closing(db()) as c,c:
+        c.execute('BEGIN IMMEDIATE')
+        c.execute("UPDATE precision_watches SET state='expired' WHERE state='armed' AND expires IS NOT NULL AND expires<=?",(time.time(),))
+        if c.execute("SELECT COUNT(*) FROM precision_watches WHERE state='armed'").fetchone()[0]>=20:raise ValueError('Maximum 20 armed precision watches')
+        # Only one active entry setup per symbol/mode and one exit plan per tracked holding.
+        for r in c.execute("SELECT id,data FROM precision_watches WHERE state='armed' AND symbol=? AND exchange=? AND kind=?",(s,e,kind)).fetchall():
+            d=json.loads(r['data'])
+            if (kind=='entry' and d['mode']==data['mode']) or (kind=='exit' and d['holding_id']==data['holding_id']):c.execute("UPDATE precision_watches SET state='cancelled' WHERE id=?",(r['id'],))
+        rid=c.execute("INSERT INTO precision_watches(symbol,exchange,kind,data,state,created,expires) VALUES(?,?,?,?, 'armed',?,?)",(s,e,kind,json.dumps(data,allow_nan=False),time.time(),expires)).lastrowid
+    precision_load_watches();return {'id':rid,'state':'armed','expires':expires}
+
+@app.post('/api/precision/signals')
+def precision_arm_entry(q:PrecisionEntryWatch):
+    try:
+        s,e,session=precision_market(q.symbol,q.exchange)
+        with precision_lock:plan=precision_cache.get(precision_key(s,e,q.mode,q.profile))
+        if not plan or session.get('state')!='open' or plan['expires']<=time.time():raise ValueError('Prepare a fresh precision setup before arming an entry signal.')
+        if not any(x['ready'] for x in plan['candidates']):raise ValueError('No confirmed setup to arm. A new completed candle is required.')
+        return precision_add_watch(s,e,'entry',plan,plan['expires'])
+    except ValueError as e:raise HTTPException(400,str(e))
+
+@app.post('/api/precision/positions')
+def precision_arm_exit(q:PrecisionExitWatch):
+    try:
+        with closing(db()) as c:h=c.execute('SELECT * FROM holdings WHERE id=?',(q.holding_id,)).fetchone()
+        if not h or h['currency']!='USD':raise ValueError('Choose an existing USD holding.')
+        s,e,_=precision_market(h['symbol'],h['exchange'])
+        precision.position_status(h['cost'],h['cost'],q.stop,q.target,q.trail_pct)
+        return precision_add_watch(s,e,'exit',{'holding_id':h['id'],'entry':h['cost'],'quantity':h['quantity'],'stop':q.stop,'target':q.target,'trail_pct':q.trail_pct})
+    except ValueError as e:raise HTTPException(400,str(e))
+
+@app.get('/api/precision/signals')
+def precision_signals():
+    now=time.time(); precision_load_watches(); output=[]
+    with closing(db()) as c:
+        for r in c.execute('SELECT * FROM precision_watches ORDER BY id DESC LIMIT 100'):
+            item=dict(r); data=json.loads(item.pop('data'))
+            if item['kind']=='entry':
+                item['mode']=data['mode'];item['setups']=[{k:x[k] for k in ('strategy','entry_floor','entry_ceiling','stop','target')} for x in data['candidates'] if x['ready']]
+            else:
+                item.update({k:data[k] for k in ('holding_id','entry','quantity','stop','target','trail_pct')})
+                if item['state']=='armed':
+                    q=precision_quote(item['symbol'],item['exchange'])
+                    if q and 0<=now-q['timestamp']<=30 and precision_watch_policy() and market_clock(item['exchange'],item['symbol']).get('state')=='open':
+                        if item['provider'] and item['provider']!=q['provider'] and data['trail_pct']:
+                            item['position_status']={'decision':'DATA UNAVAILABLE','reason':'Trailing peak belongs to a different provider; recreate the exit plan to reset.'}
+                        else:item['position_status']=precision.position_status(q['price'],data['entry'],data['stop'],data['target'],data['trail_pct'],item['peak']);item['price']=q['price']
+                    else:item['position_status']={'decision':'DATA UNAVAILABLE','reason':'No fresh regular-session monitored quote.'}
+            if item['state']=='armed':
+                key=(item['symbol'],item['exchange']); item['monitoring']='receiving' if 'Signals' in realtime.consumers.get(key,()) and realtime.latest.get(key) and now-realtime.latest[key]['timestamp']<=30 else 'awaiting feed / capacity / policy'
+            output.append(item)
+    return output
+
+@app.delete('/api/precision/signals/{wid}')
+def precision_cancel(wid:int):
+    with precision_lock,closing(db()) as c,c:c.execute("UPDATE precision_watches SET state='cancelled' WHERE id=? AND state='armed'",(wid,))
+    precision_load_watches();return {'ok':True}
+
+def precision_watch_event(s,e,q):
+    now=time.time();stamp=q['timestamp'];p=q['price']
+    if not 0<=now-stamp<=30 or not precision_watch_policy():return
+    messages=[]
+    with precision_lock:
+        rows=[r for r in precision_watches.values() if (r['symbol'],r['exchange'])==(s,e)]
+        for row in rows:
+            rid=row['id'];data=row['data']
+            if row['last_stamp'] is not None and stamp<=row['last_stamp']:continue
+            if row['expires'] is not None and now>=row['expires']:
+                with closing(db()) as c,c:c.execute("UPDATE precision_watches SET state='expired' WHERE id=? AND state='armed'",(rid,))
+                precision_watches.pop(rid,None);continue
+            hit=False;outcome=None;peak=row['peak']
+            if row['kind']=='entry':
+                d=precision.decide(data,q,now,True)
+                if d['decision']=='BUY NOW':
+                    r=d['selected'];hit=True;outcome=f"BUY NOW rule signal · {r['strategy']} · observed {p:g} USD · entry {r['entry_floor']:.5g}–{r['entry_ceiling']:.5g}, stop {r['stop']:.5g}, target {r['target']:.5g} ({r['target_basis']})."
+            else:
+                # Deleted or modified holdings are never silently treated as an active position.
+                with closing(db()) as c:h=c.execute('SELECT * FROM holdings WHERE id=?',(data['holding_id'],)).fetchone()
+                if not h or h['cost']!=data['entry'] or h['quantity']!=data['quantity']:
+                    with closing(db()) as c,c:c.execute("UPDATE precision_watches SET state='cancelled' WHERE id=? AND state='armed'",(rid,))
+                    precision_watches.pop(rid,None);continue
+                if row['provider'] and row['provider']!=q['provider'] and data['trail_pct']:continue
+                d=precision.position_status(p,data['entry'],data['stop'],data['target'],data['trail_pct'],peak);peak=d['peak'];hit=d['decision']!='HOLD';outcome=f"{d['decision']} · {d['reason']} · observed {p:g} USD · effective stop {d['effective_stop']:.5g}, target {data['target']:.5g}."
+            # Entry plans are immutable. Persist only meaningful exits, new trailing peaks, or a trigger.
+            if hit or (row['kind']=='exit' and (peak!=row['peak'] or row['provider'] is None)):
+                with closing(db()) as c,c:
+                    updated=c.execute("UPDATE precision_watches SET state=?,outcome=?,last_stamp=?,provider=?,peak=? WHERE id=? AND state='armed'",('triggered' if hit else 'armed',outcome if hit else None,stamp,q['provider'],peak,rid)).rowcount
+                    if hit and updated:
+                        msg=f"PRECISION SIGNAL | {s} {e}\n{outcome}\n{q['provider']} trade at {datetime.fromtimestamp(stamp,timezone.utc).isoformat()}. Bid/ask not verified; no order placed."
+                        c.execute('INSERT INTO events(symbol,message) VALUES(?,?)',(s,msg));messages.append(msg)
+                if hit:precision_watches.pop(rid,None)
+                else:row.update(last_stamp=stamp,provider=q['provider'],peak=peak)
+    for msg in messages:rt_enqueue_notification(msg)
+
+realtime.precision_event=precision_watch_event
+
+@app.get('/api/precision/opportunities')
+def precision_opportunities(mode:str='Intraday',profile:str='Balanced'):
+    if mode not in precision.MODES or profile not in PROFILES:raise HTTPException(400,'Unsupported precision configuration')
+    with precision_lock:keys=[k for k in precision_cache if k[2:]==(mode,profile,tuple(NAMES),True)]
+    rows=[]
+    for s,e,_,_,_,_ in keys[-20:]:
+        try:
+            d=precision_read(s,e,mode,profile)
+            r=d.get('selected') or {}
+            rows.append({k:d.get(k) for k in ('symbol','exchange','decision','price','reason','expires','quote_time','provider')}|{'strategy':r.get('strategy'),'entry_floor':r.get('entry_floor'),'entry_ceiling':r.get('entry_ceiling'),'target':r.get('target'),'stop':r.get('stop')})
+        except ValueError:continue
+    rank={'BUY NOW':0,'BUY ON BREAKOUT':1,'BUY ON DIP':1,'AVOID':2,'DATA UNAVAILABLE':3}
+    return {'rows':sorted(rows,key=lambda r:rank.get(r['decision'],4)),'scope':'Prepared setups only; not a market-wide scanner. No upstream requests.'}
