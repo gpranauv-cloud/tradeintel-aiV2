@@ -4,7 +4,7 @@ from finnhub_provider import eligible
 
 class Realtime:
     def __init__(self, engine, demand, policy, alerts, evaluate):
-        self.engine=engine; self.demand=demand; self.policy=policy; self.alerts=alerts; self.evaluate=evaluate; self.simulator_event=None; self.simulator_error=None; self.simulator_errors=0
+        self.engine=engine; self.demand=demand; self.policy=policy; self.alerts=alerts; self.evaluate=evaluate; self.precision_event=None; self.precision_error=None; self.simulator_event=None; self.simulator_error=None; self.simulator_errors=0
         self.lock=threading.RLock(); self.refs={}; self.active={}; self.latest={}; self.pending=queue.Queue(4096); self.dropped=0; self.processed=0; self.signature=None; self.error=None; self.reset=set(); self.watched=frozenset(); self.policy_cache={};self.consumers={}
         for name,stream in engine.streams.items():
             stream.listener=lambda tick,n=name:self.publish(n,tick)
@@ -55,6 +55,9 @@ class Realtime:
             if self.simulator_event and 'Simulator' in self.consumers.get(key,()):
                 try:self.simulator_event(*key,dict(self.latest[key]));self.simulator_error=None
                 except Exception:self.simulator_errors+=1;self.simulator_error='Simulator trade processing failed; check service logs or pause session'
+            if self.precision_event and 'Signals' in self.consumers.get(key,()):
+                try:self.precision_event(*key,dict(self.latest[key]));self.precision_error=None
+                except Exception:self.precision_error='Precision signal processing failed; check monitoring health'
             for alert in self.alerts(*key) if 'Alerts' in self.consumers.get(key,()) else []:
                 self.evaluate(alert,{'price':p,'timestamp':f'{stamp:.6f}:{tick["sequence"]:020d}','provider':provider+' live','currency':'USD','cache_stale':False},baseline)
             self.processed+=1
@@ -64,7 +67,7 @@ class Realtime:
             for key,names in self.refs.items():
                 q=self.latest.get(key);active=self.active.get(key);fresh=bool(q and time.time()-q['timestamp']<=30 and self.engine.allowed(active) and self.engine.streams[active].snapshot(key[0])['state']=='receiving')
                 rows.append(dict(symbol=key[0],exchange=key[1],providers=names,quote=q,state='receiving' if fresh else 'stale' if q else 'awaiting_trade'))
-            return dict(rows=rows,processed=self.processed,dropped=self.dropped,queued=self.pending.qsize(),error=self.error,simulator_error=self.simulator_error,simulator_errors=self.simulator_errors)
+            return dict(rows=rows,processed=self.processed,dropped=self.dropped,queued=self.pending.qsize(),error=self.error,simulator_error=self.simulator_error,simulator_errors=self.simulator_errors,precision_error=self.precision_error)
     def run(self,stop):
         next_check=0;last_dropped=0
         try:
