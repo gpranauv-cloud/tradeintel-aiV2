@@ -18,7 +18,7 @@ from fastapi import Request
 from fastapi.responses import RedirectResponse, JSONResponse, Response
 from urllib.parse import parse_qs
 COOKIE = 'tradeintel_session'
-RELEASE = '8.0.0'
+RELEASE = '8.0.1'
 PUBLIC = {'/version','/login','/sw.js','/manifest.json','/icon.svg','/app-icon/192.png','/app-icon/512.png'}
 LOGIN_HTML = """<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>TradeIntel AI · Sign in</title><link rel="manifest" href="/manifest.json"><link rel="apple-touch-icon" href="/app-icon/192.png"><style> *{box-sizing:border-box}body{margin:0;min-height:100dvh;display:grid;place-items:center;background:radial-gradient(ellipse at top left,#392b65,transparent 70%),#0c1423;color:#eaf0ff;font:16px system-ui;padding:24px}main{width:min(100%,420px);padding:30px;border:1px solid #485578;border-radius:24px;background:#172237;box-shadow:0 20px 80px #0005}img{width:68px;border-radius:18px}h1{letter-spacing:-1px;margin:12px 0}h1 span{color:#73e5b6}p{color:#aebbd0;line-height:1.5}label{display:block;margin:16px 0 6px}input:not([type=checkbox]){width:100%;padding:14px;border:1px solid #536180;background:#101a2a;color:white;border-radius:10px;font:inherit}button{width:100%;padding:15px;border:0;border-radius:10px;background:#7760d5;color:white;font:600 16px system-ui;margin-top:20px}small{color:#aebbd0}.error{color:#ff9ab0}</style></head><body><main><img src="/app-icon/192.png" alt=""><h1>TradeIntel <span>AI</span></h1><small>MARKET TERMINAL / V7.8.6</small><h2>Welcome back</h2><p>Sign in to your private trading dashboard.</p>ERROR_PLACEHOLDER<form method="post" action="/login"><label for="user">Username</label><input id="user" name="username" value="trader" autocomplete="username" required><label for="pass">Password</label><input id="pass" name="password" type="password" autocomplete="current-password" required><label><input type="checkbox" name="remember" value="yes" checked> Keep me signed in</label><button type="submit">Sign in</button></form><p><small>Private access · HTTPS session</small></p></main></body></html>"""
 def password_tag():
@@ -475,15 +475,19 @@ def unsubscribe(q:Subscription):
 def send_push(message):
     from pywebpush import webpush,WebPushException
     with db() as c:subs=c.execute('SELECT * FROM push_sub').fetchall()
-    if not subs:return
+    if not subs:return (0,0)
+    delivered=failed=0
     k=serialization.load_pem_private_key(vapid_key().encode(),password=None)
     private=base64.urlsafe_b64encode(k.private_numbers().private_value.to_bytes(32,'big')).decode().rstrip('=')
     for s in subs:
-        try:webpush(subscription_info=json.loads(s['data']),data=json.dumps({'title':'TradeIntel AI','body':message[:500]}),vapid_private_key=private,vapid_claims={'sub':os.getenv('VAPID_SUBJECT') or ('https://'+os.getenv('RAILWAY_PUBLIC_DOMAIN','localhost'))},timeout=15)
+        try:webpush(subscription_info=json.loads(s['data']),data=json.dumps({'title':'TradeIntel AI','body':message[:500]}),vapid_private_key=private,vapid_claims={'sub':os.getenv('VAPID_SUBJECT') or ('https://'+os.getenv('RAILWAY_PUBLIC_DOMAIN','localhost'))},timeout=15);delivered+=1
         except WebPushException as e:
             if e.response is not None and e.response.status_code in (404,410):
                 with db() as c:c.execute('DELETE FROM push_sub WHERE endpoint=?',(s['endpoint'],))
-            logging.warning('Push delivery failed')
+            failed+=1;logging.warning('Push delivery failed')
+        except Exception:
+            failed+=1;logging.warning('Push delivery unavailable')
+    return delivered,failed
 old_record=record
 def record(symbol,message):
     old_record(symbol,message)
@@ -526,6 +530,9 @@ def init():
     with db() as c:
         c.execute('CREATE TABLE IF NOT EXISTS price_alerts(id INTEGER PRIMARY KEY, symbol TEXT NOT NULL, exchange TEXT NOT NULL, direction TEXT NOT NULL, target REAL NOT NULL, purpose TEXT NOT NULL, repeat INTEGER NOT NULL, enabled INTEGER NOT NULL DEFAULT 1, last_price REAL, last_quote TEXT, checked TEXT, error TEXT, fired INTEGER NOT NULL DEFAULT 0)')
 
+    with closing(db()) as c,c:
+        init_alert_delivery(c)
+        c.execute("UPDATE alert_delivery SET state='Unknown after restart' WHERE state='Queued'")
     precision_init()
     import paper_ticket
     with closing(db()) as c,c:paper_ticket.init(c)
@@ -550,28 +557,46 @@ def save_preferences(q:Preferences):
     return preferences()
 
 class PriceAlert(BaseModel):
-    symbol:str; exchange:str=''; direction:str; target:float=Field(gt=0,le=1e12); purpose:str='Price watch'; repeat:bool=False
+    symbol:str; exchange:str=''; direction:str; target:float=Field(gt=0,le=1e12); purpose:str='Price watch'; repeat:bool=False; enable_live:bool=False
 class AlertToggle(BaseModel):enabled:bool
 @app.get('/api/price-alerts')
 def list_alerts():
-    with db() as c:return [dict(r) for r in c.execute('SELECT * FROM price_alerts ORDER BY id DESC')]
+    with closing(db()) as c: rows=[dict(r) for r in c.execute('SELECT * FROM price_alerts ORDER BY id DESC')]
+    health=alert_monitor_health()
+    with closing(db()) as c:
+        delivery={r['alert_id']:dict(r) for r in c.execute('SELECT * FROM alert_delivery')}
+    for row in rows:
+        row.update(alert_monitor_state(row,health));row['delivery']=delivery.get(row['id'])
+    return rows
 @app.post('/api/price-alerts')
 def create_alert(a:PriceAlert):
     try:s=check_symbol(a.symbol)
     except ValueError as e:raise HTTPException(400,str(e))
-    if a.direction not in ('above','below') or a.purpose not in ('Price watch','Buy opportunity','Take profit','Stop loss'):raise HTTPException(400,'Invalid alert condition')
-    with db() as c:
+    if a.direction not in ('above','below','at_above','at_below') or a.purpose not in ('Price watch','Buy opportunity','Take profit','Stop loss'):raise HTTPException(400,'Invalid alert condition')
+    exchange=a.exchange.strip().upper()
+    with closing(db()) as c,c:
+        c.execute('BEGIN IMMEDIATE')
         if c.execute('SELECT count(*) FROM price_alerts').fetchone()[0]>=50:raise HTTPException(400,'Maximum 50 saved alerts')
-        cur=c.execute('INSERT INTO price_alerts(symbol,exchange,direction,target,purpose,repeat) VALUES(?,?,?,?,?,?)',(s,a.exchange.strip().upper(),a.direction,a.target,a.purpose,int(a.repeat)))
-        return {'id':cur.lastrowid}
+        if a.enable_live and eligible(s,exchange):enable_live_alerts_in_transaction(c)
+        cur=c.execute('INSERT INTO price_alerts(symbol,exchange,direction,target,purpose,repeat) VALUES(?,?,?,?,?,?)',(s,exchange,a.direction,a.target,a.purpose,int(a.repeat)))
+        ident=cur.lastrowid
+    return {'id':ident,'live_requested':bool(a.enable_live and eligible(s,exchange))}
 @app.patch('/api/price-alerts/{id}')
 def toggle_alert(id:int,q:AlertToggle):
     with db() as c:c.execute('UPDATE price_alerts SET enabled=?,last_price=NULL,last_quote=NULL,error=NULL WHERE id=?',(int(q.enabled),id))
     return {'ok':True}
 @app.delete('/api/price-alerts/{id}')
 def delete_alert(id:int):
-    with db() as c:c.execute('DELETE FROM price_alerts WHERE id=?',(id,))
+    with closing(db()) as c,c:
+        c.execute('DELETE FROM price_alerts WHERE id=?',(id,));c.execute('DELETE FROM alert_delivery WHERE alert_id=?',(id,))
     return {'ok':True}
+
+def init_alert_delivery(c):
+    c.execute('CREATE TABLE IF NOT EXISTS alert_delivery(alert_id INTEGER PRIMARY KEY,event_id INTEGER NOT NULL,state TEXT NOT NULL,detail TEXT NOT NULL,stamp TEXT DEFAULT CURRENT_TIMESTAMP)')
+
+def alert_delivery_update(alert_id,event_id,state,detail):
+    with closing(db()) as c,c:
+        c.execute('UPDATE alert_delivery SET state=?,detail=?,stamp=CURRENT_TIMESTAMP WHERE alert_id=? AND event_id=?',(state,detail,alert_id,event_id))
 
 def evaluate_price_alert(a, q, reset=False, async_notify=False):
     p=q.get('price');raw_stamp=str(q.get('timestamp') or q.get('datetime') or ''); provider=q.get('provider','Twelve Data');stamp=provider+'|'+raw_stamp if raw_stamp else ''
@@ -581,9 +606,13 @@ def evaluate_price_alert(a, q, reset=False, async_notify=False):
     # Ignore out-of-order provider quotes, where timestamps are comparable.
     same_provider=bool(a['last_quote'] and a['last_quote'].startswith(provider+'|'))
     if same_provider and stamp<a['last_quote'] and not reset:return None
-    prev=a['last_price'] if same_provider and not reset else None;above=a['direction']=='above';target=a['target']
-    # First observation establishes a baseline; actual crossing required.
-    hit=prev is not None and ((prev<target<=p) if above else (prev>target>=p))
+    prev=a['last_price'] if same_provider and not reset else None;above=a['direction'] in ('above','at_above');target=a['target']
+    level=a['direction'] in ('at_above','at_below')
+    satisfied=p>=target if above else p<=target
+    # Level alerts fire on first qualifying observation; recurring alerts rearm only outside the level.
+    # Keep the previous level state across reconnects to avoid repeated notifications.
+    last=a['last_price'] if level else prev
+    hit=satisfied and (last is None or (last<target if above else last>target)) and (level or prev is not None)
     # Coalesce same-side database writes, never coalesce threshold transitions.
     if async_notify and not reset and prev is not None and not hit and ((prev<target)==(p<target) if above else (prev>target)==(p>target)):
         try:
@@ -592,17 +621,15 @@ def evaluate_price_alert(a, q, reset=False, async_notify=False):
     with closing(db()) as c,c:
         updated=c.execute('UPDATE price_alerts SET last_price=?,last_quote=?,checked=CURRENT_TIMESTAMP,error=NULL,fired=fired+?,enabled=? WHERE id=? AND enabled=1 AND last_quote IS ?',(p,stamp,int(hit),int(not hit or a['repeat']),a['id'],a['last_quote'])).rowcount
         if hit and updated:
-            msg=f"PRICE ALERT | {a['symbol']} {a['exchange']} | {a['purpose']}\nCrossed {a['direction']} {target:g}; observed {p:g} {q.get('currency') or ''}. Provider time {stamp}. Feed may be delayed; no order placed."
-            c.execute('INSERT INTO events(symbol,message) VALUES(?,?)',(a['symbol'],msg))
+            msg=f"PRICE ALERT | {a['symbol']} {a['exchange']} | {a['purpose']}\n{('At or '+('above' if above else 'below')) if level else ('Crossed '+a['direction'])} {target:g}; observed {p:g} {q.get('currency') or ''}. Provider time {stamp}. Feed may be delayed; no order placed."
+            event_id=c.execute('INSERT INTO events(symbol,message) VALUES(?,?)',(a['symbol'],msg)).lastrowid
+            init_alert_delivery(c)
+            c.execute('INSERT OR REPLACE INTO alert_delivery(alert_id,event_id,state,detail) VALUES(?,?,?,?)',(a['id'],event_id,'Queued','Trigger recorded; notification pending'))
         else:msg=None
     if msg and async_notify:
-        rt_enqueue_notification(msg)
+        rt_enqueue_notification(msg,a['id'],event_id)
     elif msg:
-        try:send_push(msg)
-        except Exception:logging.warning('Price alert push unavailable')
-        if os.getenv('TELEGRAM_BOT_TOKEN') and os.getenv('TELEGRAM_CHAT_ID'):
-            try:telegram(msg)
-            except Exception:logging.warning('Price alert Telegram unavailable')
+        deliver_alert_notification(msg,a['id'],event_id)
     return msg
 
 def price_scan():
@@ -1105,12 +1132,11 @@ def rt_demand(include_overflow=False):
     sim_stocks=simulator.live_demand()
     for s,e,held in sim_stocks:
         if held:add(s,e,'Simulator')
-    for s,e,held in sim_stocks:add(s,e,'Simulator')
     with closing(db()) as c:
         if cfg['enabled'] and ac['alerts']:
-            for r in c.execute('SELECT symbol,exchange FROM price_alerts WHERE enabled=1 ORDER BY id'):add(*r,'Alerts')
-        for s,e in precision_watch_demand():add(s,e,'Signals')
+            for r in c.execute("SELECT symbol,exchange FROM price_alerts WHERE enabled=1 ORDER BY CASE WHEN purpose IN ('Stop loss','Take profit') THEN 0 ELSE 1 END,id"):add(*r,'Alerts')
         for s,e,held in sim_stocks:add(s,e,'Simulator')
+        for s,e in precision_watch_demand():add(s,e,'Signals')
         if cfg['enabled'] and cfg['portfolio']:
             for r in c.execute("SELECT symbol,exchange FROM holdings WHERE currency='USD' ORDER BY id"):add(*r,'Portfolio')
         if cfg['enabled'] and cfg['discover'] and ac['discover'] and setting('discovery','0')=='1':
@@ -1124,22 +1150,37 @@ def rt_alerts(s,e):
     with closing(db()) as c:return c.execute('SELECT * FROM price_alerts WHERE enabled=1 AND symbol=? AND UPPER(exchange)=?',(s,e)).fetchall()
 
 rt_notifications=queue.Queue(128);rt_notification_drops=0
-def rt_enqueue_notification(msg):
+def rt_enqueue_notification(msg,alert_id=None,event_id=None):
     global rt_notification_drops
-    try:rt_notifications.put_nowait(msg)
-    except queue.Full:rt_notification_drops+=1
+    try:rt_notifications.put_nowait((msg,alert_id,event_id))
+    except queue.Full:
+        rt_notification_drops+=1
+        if alert_id is not None:alert_delivery_update(alert_id,event_id,'Failed','Notification queue full; trigger recorded')
+
+def deliver_alert_notification(msg,alert_id=None,event_id=None):
+    delivered=failed=0
+    try:
+        result=send_push(msg)
+        if result:delivered,failed=result
+    except Exception:failed+=1;logging.warning('Live alert push unavailable')
+    if os.getenv('TELEGRAM_BOT_TOKEN') and os.getenv('TELEGRAM_CHAT_ID'):
+        try:telegram(msg);delivered+=1
+        except Exception:failed+=1;logging.warning('Live alert Telegram unavailable')
+    if alert_id is not None:
+        state='Partial' if delivered and failed else 'Accepted by provider' if delivered else 'Failed' if failed else 'No channels configured'
+        alert_delivery_update(alert_id,event_id,state,f'{delivered} accepted, {failed} failed; device receipt not verified')
 
 def rt_notify_worker():
     while not stop_event.is_set():
-        try:msg=rt_notifications.get(timeout=.5)
+        try:msg,alert_id,event_id=rt_notifications.get(timeout=.5)
         except queue.Empty:continue
-        try:send_push(msg)
-        except Exception:logging.warning('Live alert push unavailable')
-        if os.getenv('TELEGRAM_BOT_TOKEN') and os.getenv('TELEGRAM_CHAT_ID'):
-            try:telegram(msg)
-            except Exception:logging.warning('Live alert Telegram unavailable')
+        try:deliver_alert_notification(msg,alert_id,event_id)
+        except Exception:logging.exception('Alert delivery status update failed')
 
 realtime=Realtime(data_engine,rt_demand,rt_policy,rt_alerts,lambda a,q,reset:evaluate_price_alert(a,q,reset,True))
+def rt_alert_error(alert):
+    with closing(db()) as c,c:c.execute("UPDATE price_alerts SET error='Live alert evaluation failed; check service logs',checked=CURRENT_TIMESTAMP WHERE id=? AND enabled=1",(alert['id'],))
+realtime.alert_error=rt_alert_error
 realtime.simulator_event=simulator.live_event
 def sim_live_quote(s,e):
     if 'Simulator' not in realtime.consumers.get((s,e),()):raise ValueError('Simulator live subscription not yet active; check shared capacity')
@@ -1154,7 +1195,7 @@ simulator.live_quote=sim_live_quote
 def realtime_status():
     d=realtime.status();wanted=rt_demand(True);selected=set(list(wanted)[:rt_config()['cap']]);rows=d['rows'];seen={(r['symbol'],r['exchange']) for r in rows}
     for r in rows:
-        key=(r['symbol'],r['exchange']);r['consumers']=sorted(wanted.get(key,[]))
+        key=(r['symbol'],r['exchange']);r['consumers']=sorted(wanted.get(key,[]));r['actual_consumers']=sorted(realtime.consumers.get(key,()))
         if key not in selected:r['state']='disabled'
     for key,kinds in wanted.items():
         if key not in seen:rows.append(dict(symbol=key[0],exchange=key[1],consumers=sorted(kinds),state='waiting_capacity' if key in selected else 'outside_cap',quote=None,providers=[]))
@@ -1164,6 +1205,45 @@ def realtime_status():
 def realtime_config(q:RealtimeConfig):
     with db() as c:c.execute("INSERT OR REPLACE INTO config VALUES('realtime782',?)",(json.dumps(q.model_dump()),))
     return {'config':rt_config()}
+
+def alert_monitor_health():
+    cfg=rt_config(); ac=arm.config(); wanted=rt_demand(True);status=realtime.status()
+    return dict(cfg=cfg,ac=ac,selected=set(list(wanted)[:cfg['cap']]),rows={(r['symbol'],r['exchange']):r for r in status['rows']},providers=any(data_engine.allowed(n) for n in data_engine.streams),acquire_errors=status.get('acquire_errors',{}))
+
+def alert_monitor_state(a,h):
+    key=(a['symbol'],a['exchange'].strip().upper());r=h['rows'].get(key,{})
+    def result(state,reason):return dict(monitor_state=state,monitor_reason=reason)
+    if not a['enabled']:return result('Triggered / off' if a['fired'] else 'Disabled','Not evaluating')
+    if h['ac']['mode'] not in ('active','economy'):return result('Paused','Economy or Active mode required')
+    if not h['ac']['alerts']:return result('Paused','Automatic price alerts disabled in Resources')
+    if not eligible(*key) or not h['cfg']['enabled']:
+        if not arm.allowed('alerts',*key):return result('Paused','Outside configured polling session')
+        return result('Polling','Background live monitoring disabled or unsupported exchange; scheduled quotes only; crossings may be missed')
+    if arm.market(*key)!='open':return result('Market closed','Live alerts use regular US session only')
+    if key not in h['selected']:return result('Capacity blocked','Shared background symbol cap reached')
+    if not h['providers']:return result('Provider unavailable','No enabled streaming provider')
+    if 'Alerts' not in realtime.consumers.get(key,()):return result('Awaiting subscription',h.get('acquire_errors',{}).get('@'.join(key),'Reconciliation pending or provider capacity unavailable'))
+    if r.get('state')!='receiving':return result('Awaiting fresh trade','Subscription requested; no current eligible trade')
+    if a['error']:return result('Evaluation error',a['error'])
+    if a['last_price'] is None:return result('Awaiting evaluation','Fresh feed available; waiting for alert evaluation')
+    return result('Monitoring','Fresh shared trade feed; last evaluation shown below')
+
+def enable_live_alerts_in_transaction(c):
+    # Explicit user opt-in only. Both flags are committed together; no mode or budget change.
+    ac=json.loads(c.execute('SELECT data FROM arm_config WHERE id=1').fetchone()[0])
+    if ac.get('mode') not in ('economy','active'):raise HTTPException(400,'Select Economy or Active mode in Resources first, or uncheck live activation to save a paused alert')
+    row=c.execute("SELECT value FROM config WHERE key='realtime782'").fetchone()
+    cfg={**RT_DEFAULT,**json.loads(row[0] if row else '{}')};cfg['enabled']=True
+    ac['alerts']=True
+    c.execute('UPDATE arm_config SET data=? WHERE id=1',(json.dumps(ac),))
+    c.execute("INSERT OR REPLACE INTO config VALUES('realtime782',?)",(json.dumps(cfg),))
+    return cfg
+
+@app.post('/api/price-alerts/enable-live')
+def enable_live_alerts():
+    with closing(db()) as c,c:
+        c.execute('BEGIN IMMEDIATE');cfg=enable_live_alerts_in_transaction(c)
+    return {'ok':True,'config':cfg}
 
 @app.get('/api/realtime/portfolio')
 def realtime_portfolio():
