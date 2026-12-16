@@ -1,11 +1,11 @@
 """Bounded, opt-in background subscriptions and ordered alert event delivery."""
-import queue, threading, time, math
+import queue, threading, time, math, logging
 from finnhub_provider import eligible
 
 class Realtime:
     def __init__(self, engine, demand, policy, alerts, evaluate):
         self.engine=engine; self.demand=demand; self.policy=policy; self.alerts=alerts; self.evaluate=evaluate; self.precision_event=None; self.precision_error=None; self.simulator_event=None; self.simulator_error=None; self.simulator_errors=0
-        self.lock=threading.RLock(); self.refs={}; self.active={}; self.latest={}; self.pending=queue.Queue(4096); self.dropped=0; self.processed=0; self.signature=None; self.error=None; self.reset=set(); self.watched=frozenset(); self.policy_cache={};self.consumers={}
+        self.lock=threading.RLock(); self.refs={}; self.active={}; self.latest={}; self.pending=queue.Queue(4096); self.dropped=0; self.processed=0; self.signature=None; self.error=None; self.reset=set(); self.watched=frozenset(); self.policy_cache={};self.consumers={};self.acquire_errors={};self.alert_error=None;self.alert_errors=0
         for name,stream in engine.streams.items():
             stream.listener=lambda tick,n=name:self.publish(n,tick)
     def publish(self,provider,tick):
@@ -20,18 +20,23 @@ class Realtime:
             for key in list(self.refs):
                 if key not in wanted:
                     self.engine.release(key[0],self.refs.pop(key));self.active.pop(key,None);self.latest.pop(key,None);self.reset.add(key)
+            self.acquire_errors={}
             for key in wanted:
                 if key not in self.refs:
                     try:self.refs[key]=self.engine.acquire(*key);self.reset.add(key)
-                    except ValueError:continue
+                    except ValueError:
+                        self.acquire_errors['@'.join(key)]='No eligible preferred/fallback stream or provider capacity; review Resources';continue
+            # Consumer changes must not reset an existing crossing baseline.
+            # Newly added alerts have their own NULL baseline in the database.
+            # Re-enable after a gap in alert monitoring must establish a new baseline.
             for key in self.refs:
-                if self.consumers.get(key)!=wanted.get(key):self.reset.add(key)
+                if 'Alerts' in wanted[key] and 'Alerts' not in self.consumers.get(key,()):self.reset.add(key)
             self.consumers={key:wanted[key] for key in self.refs}
             self.policy_cache.clear();self.reset.intersection_update(self.refs);self.watched=frozenset(k[0] for k in self.refs)
     def clear(self):
         with self.lock:
             for key,names in self.refs.items():self.engine.release(key[0],names)
-            self.refs.clear();self.active.clear();self.latest.clear();self.reset.clear();self.watched=frozenset();self.consumers.clear()
+            self.refs.clear();self.active.clear();self.latest.clear();self.reset.clear();self.watched=frozenset();self.consumers.clear();self.acquire_errors.clear()
     def permitted(self,key,provider):
         k=(key,provider); now=time.monotonic(); cached=self.policy_cache.get(k)
         if cached and now-cached[0]<1:return cached[1]
@@ -52,14 +57,19 @@ class Realtime:
                 if active!=provider or (old and (stamp-old['timestamp']>30 or old.get('generation')!=tick.get('generation'))):self.reset.add(key)
                 self.active[key]=provider;self.latest[key]={**tick,'provider':provider,'currency':'USD','feed':'IEX' if provider=='Alpaca' else 'Finnhub trade feed'}
                 baseline=key in self.reset;self.reset.discard(key)
+            for alert in self.alerts(*key) if 'Alerts' in self.consumers.get(key,()) else []:
+                try:self.evaluate(alert,{'price':p,'timestamp':f'{stamp:.6f}:{tick["sequence"]:020d}','provider':provider+' live','currency':'USD','cache_stale':False},baseline)
+                except Exception:
+                    self.alert_errors+=1;logging.exception('Live price alert evaluation failed')
+                    if self.alert_error:
+                        try:self.alert_error(alert)
+                        except Exception:logging.exception('Alert error status update failed')
             if self.simulator_event and 'Simulator' in self.consumers.get(key,()):
                 try:self.simulator_event(*key,dict(self.latest[key]));self.simulator_error=None
                 except Exception:self.simulator_errors+=1;self.simulator_error='Simulator trade processing failed; check service logs or pause session'
             if self.precision_event and 'Signals' in self.consumers.get(key,()):
                 try:self.precision_event(*key,dict(self.latest[key]));self.precision_error=None
                 except Exception:self.precision_error='Precision signal processing failed; check monitoring health'
-            for alert in self.alerts(*key) if 'Alerts' in self.consumers.get(key,()) else []:
-                self.evaluate(alert,{'price':p,'timestamp':f'{stamp:.6f}:{tick["sequence"]:020d}','provider':provider+' live','currency':'USD','cache_stale':False},baseline)
             self.processed+=1
     def status(self):
         with self.lock:
@@ -67,7 +77,7 @@ class Realtime:
             for key,names in self.refs.items():
                 q=self.latest.get(key);active=self.active.get(key);fresh=bool(q and time.time()-q['timestamp']<=30 and self.engine.allowed(active) and self.engine.streams[active].snapshot(key[0])['state']=='receiving')
                 rows.append(dict(symbol=key[0],exchange=key[1],providers=names,quote=q,state='receiving' if fresh else 'stale' if q else 'awaiting_trade'))
-            return dict(rows=rows,processed=self.processed,dropped=self.dropped,queued=self.pending.qsize(),error=self.error,simulator_error=self.simulator_error,simulator_errors=self.simulator_errors,precision_error=self.precision_error)
+            return dict(rows=rows,acquire_errors=dict(self.acquire_errors),alert_errors=self.alert_errors,processed=self.processed,dropped=self.dropped,queued=self.pending.qsize(),error=self.error,simulator_error=self.simulator_error,simulator_errors=self.simulator_errors,precision_error=self.precision_error)
     def run(self,stop):
         next_check=0;last_dropped=0
         try:
