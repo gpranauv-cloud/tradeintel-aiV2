@@ -1,3 +1,41 @@
+# TradeIntel AI 8.1.0 · Pearl
+
+Pearl brings the white, teal and navy interface to the existing single-user TradeIntel service. Install one package. The full package contains the complete source. The patch applies to an unmodified 8.0.1 project.
+
+## Upgrade an existing Railway installation
+
+1. Take a consistent backup of your SQLite database and record the deployed revision. Keep the current volume, mount path, environment variables and app password. The Docker default database is `/data/tradeintel.db`.
+2. Unzip the patch over the project root, beside `app.py`. Keep the directory structure. For a clean source checkout, use the full ZIP instead. Both contain the updated Dockerfile, `index.html`, `ui/pearl.css`, `ui/terminal.js` and `ui/pearl.js`. Commit and deploy the files together.
+3. Use the existing Docker build, persistent database and single web process. The included Dockerfile listens on port 8000. Keep HTTPS enabled for the secure session cookie. No new keys or database migration are required for 8.0.1.
+4. Verify that `/version` returns `8.1.0`. Reload the dashboard. If asked, sign in as `trader` using your existing `APP_PASSWORD`. Check the saved watchlist, alert states, tracked holdings and simulator session before starting anything new.
+5. In **PS → Resources** check the operating mode, budget and provider status. Open **Alerts** and check monitoring and delivery independently. If you use push or Telegram, use the notification test on your own installation and confirm receipt on the device.
+
+To roll back, deploy your previous 8.0.1 source with its original UI and the same volume. Keep the backup separate from the live volume.
+
+## New installation or local run
+
+Use Python 3.12. Create a virtual environment, install `requirements.txt`, copy `.env.example` to `.env`, set a strong private `APP_PASSWORD` and a writable persistent `DB_PATH`. Keep secrets and database files out of source control. Start with `python -m uvicorn app:app --host 127.0.0.1 --port 8000` and open `http://localhost:8000` in Chromium. Use HTTPS for remote access. The HTML depends on the running FastAPI service.
+
+A new database starts in Development mode with external requests paused. The preview's sample prices and watchlist are confined to browser tests. To use market data, configure your existing Twelve Data key for historical candles and search, then review the mode and budget in Resources. Finnhub and Alpaca remain optional US data routes. OpenAI research, push and Telegram are optional. Existing operating modes and limits remain in the database.
+
+## Finding your tools
+
+- **Overview** has the clock, search, watch card and full watchlist. Select a ticker to load its data or choose an exchange in search. Saving a heart adds a watch without starting scans. To remove a monitored stock, turn off monitoring first.
+- **Analyze** loads the selected stock. The workspace below the watchlist switches between Analysis, Price action and Paper trade. A qualifying US setup can be prepared on an explicit Analyze request. Auto-renew is off by default to limit extra data requests. Non-US research is available in the expandable market context panel.
+- **Charts** includes timeframe controls, OHLC candles, price levels and the indicator and provider menu. Watchlist sparklines use cached daily closes. A dash means the app lacks the corresponding observation. Watchlist refresh does not make additional vendor requests.
+- **News, Alerts, Portfolio, Discover and Simulator** keep the prior research, delivery log, holdings, scanner, strategy comparisons, prediction validation and journal. The manual paper account and simulator remain separate. The application submits no brokerage orders.
+- **Set alert** opens a form for review. Level alerts can match the first eligible quote. Crossing alerts need a prior observed price on the other side. These evaluate observed quotes, separate from candle-close analysis. Hold the remove button for 0.85 seconds to delete a price alert.
+- **PS** opens Settings and Resources. On a phone, **More** also opens the additional views. Settings offers Lagoon teal or Iris blue, spacing, corners, mini charts and motion. Reduced motion on the device takes priority.
+
+## Checks
+
+From the source directory, run `python -m unittest discover` and `node test_pro_chart.js`. Optional browser checks require Playwright with Chromium. Set `CHROMIUM_PATH` to a browser executable if needed. Run `python browser_pearl_smoke.py` for a local server, temporary database, login, watchlist, alert creation and removal, responsive navigation and logout. The other five browser scripts use simulated feeds and local fixtures. They do not confirm provider entitlements or device delivery.
+
+---
+
+<details>
+<summary>Archived documentation through 8.0.1. Use the upgrade steps above for Pearl.</summary>
+
 # TradeIntel AI 8.0.0 — Signature Edition
 
 ## Upgrade from V7.8.6
@@ -455,3 +493,6 @@ Deploy all patch files together, including Dockerfile and precision.py. Back up 
 
 ## V8.0.1 alert reliability hotfix
 Deploy over V8.0.0. Back up SQLite first; retain the persistent volume. In Alerts, enable live alert monitoring and verify subscriptions. Existing crossing alerts retain their crossing semantics; use At or below/above for immediate level evaluation on eligible fresh observations. Delivery acceptance is not proof of device receipt. No new environment variables or dependencies. Local regression: 173 Python tests and 11 chart-core JS tests passed; production delivery remains unverified.
+
+
+</details>
