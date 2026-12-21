@@ -18,9 +18,15 @@ from fastapi import Request
 from fastapi.responses import RedirectResponse, JSONResponse, Response
 from urllib.parse import parse_qs
 COOKIE = 'tradeintel_session'
-RELEASE = '8.0.1'
+RELEASE = '8.1.0'
 PUBLIC = {'/version','/login','/sw.js','/manifest.json','/icon.svg','/app-icon/192.png','/app-icon/512.png'}
-LOGIN_HTML = """<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>TradeIntel AI · Sign in</title><link rel="manifest" href="/manifest.json"><link rel="apple-touch-icon" href="/app-icon/192.png"><style> *{box-sizing:border-box}body{margin:0;min-height:100dvh;display:grid;place-items:center;background:radial-gradient(ellipse at top left,#392b65,transparent 70%),#0c1423;color:#eaf0ff;font:16px system-ui;padding:24px}main{width:min(100%,420px);padding:30px;border:1px solid #485578;border-radius:24px;background:#172237;box-shadow:0 20px 80px #0005}img{width:68px;border-radius:18px}h1{letter-spacing:-1px;margin:12px 0}h1 span{color:#73e5b6}p{color:#aebbd0;line-height:1.5}label{display:block;margin:16px 0 6px}input:not([type=checkbox]){width:100%;padding:14px;border:1px solid #536180;background:#101a2a;color:white;border-radius:10px;font:inherit}button{width:100%;padding:15px;border:0;border-radius:10px;background:#7760d5;color:white;font:600 16px system-ui;margin-top:20px}small{color:#aebbd0}.error{color:#ff9ab0}</style></head><body><main><img src="/app-icon/192.png" alt=""><h1>TradeIntel <span>AI</span></h1><small>MARKET TERMINAL / V7.8.6</small><h2>Welcome back</h2><p>Sign in to your private trading dashboard.</p>ERROR_PLACEHOLDER<form method="post" action="/login"><label for="user">Username</label><input id="user" name="username" value="trader" autocomplete="username" required><label for="pass">Password</label><input id="pass" name="password" type="password" autocomplete="current-password" required><label><input type="checkbox" name="remember" value="yes" checked> Keep me signed in</label><button type="submit">Sign in</button></form><p><small>Private access · HTTPS session</small></p></main></body></html>"""
+LOGIN_HTML = """<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>TradeIntel AI · Sign in</title><link rel="manifest" href="/manifest.json"><link rel="apple-touch-icon" href="/app-icon/192.png"><style>
+*{box-sizing:border-box}body{margin:0;display:grid;place-items:center;background:#f5f9fd;color:#10203e;min-height:100dvh;font:16px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",Arial,sans-serif;padding:18px}
+main{width:min(100%,430px);padding:32px;background:white;border:1px solid #e0e8f1;border-radius:25px;box-shadow:0 16px 42px #203b6110}
+h1{font-size:24px;letter-spacing:-1px;display:inline-block;margin:0 8px 22px}h1 span{color:#007974}img{vertical-align:middle;width:38px;border-radius:10px}
+h2{font-size:32px;letter-spacing:-1.5px;margin:0}p,small{color:#566982}label{display:block;margin:15px 0 5px}input:not([type=checkbox]),button{width:100%;padding:13px;font:inherit;border:1px solid #d7e3ec;border-radius:12px;color:inherit}
+button{margin-top:12px;color:white;background:#007974;font-weight:600;cursor:pointer}input{accent-color:#007974}.error{color:#bd334b}
+</style></head><body><main><img src="/app-icon/192.png" alt=""><h1>TradeIntel <span>AI</span></h1><h2>Welcome back</h2><p>Sign in to your private trading dashboard.</p>ERROR_PLACEHOLDER<form method="post" action="/login"><label for="user">Username</label><input id="user" name="username" value="trader" autocomplete="username" required><label for="pass">Password</label><input id="pass" name="password" type="password" autocomplete="current-password" required><label><input type="checkbox" name="remember" value="yes" checked> Keep me signed in</label><button type="submit">Sign in</button></form><p><small>Private access · HTTPS session</small></p></main></body></html>"""
 def password_tag():
     return hashlib.sha256(('tradeintel-password:'+os.getenv('APP_PASSWORD','')).encode()).hexdigest()
 def token_hash(token):return hashlib.sha256(token.encode()).hexdigest()
@@ -211,6 +217,8 @@ def worker():
 async def lifespan(app):
     Path(DB).parent.mkdir(parents=True,exist_ok=True); init(); simulator.init(); stop_event.clear(); threading.Thread(target=sim_worker,daemon=True).start(); t=threading.Thread(target=worker,daemon=True); t.start(); threading.Thread(target=price_worker,daemon=True).start(); rt_thread=threading.Thread(target=realtime.run,args=(stop_event,),daemon=True); rt_thread.start(); threading.Thread(target=rt_notify_worker,daemon=True).start(); yield; stop_event.set(); rt_thread.join(timeout=5); live_stream.shutdown(); data_engine.shutdown()
 app=FastAPI(lifespan=lifespan,docs_url=None,redoc_url=None,openapi_url=None)
+from fastapi.staticfiles import StaticFiles
+app.mount('/ui', StaticFiles(directory=str(ROOT/'ui')), name='pearl')
 @app.middleware('http')
 async def session_guard(request:Request,call_next):
     path=request.url.path
@@ -286,6 +294,29 @@ def api_research(q:Query):
 @app.get('/api/watch')
 def get_watch():
     with db() as c:return [dict(x) for x in c.execute('SELECT * FROM watch')]
+@app.post('/api/favorites')
+def add_favorite(w:Watch):
+    # Favoriting is separate from enabling paid scans. Preserve prior monitor state.
+    try:s=check_symbol(w.symbol)
+    except ValueError as e:raise HTTPException(400,str(e))
+    ex=w.exchange.strip().upper()
+    if len(ex)>40:raise HTTPException(400,'Invalid exchange')
+    with closing(db()) as c,c:
+        c.execute('INSERT OR IGNORE INTO watch(symbol,exchange,enabled) VALUES(?,?,0)',(s,ex))
+        row=c.execute('SELECT exchange FROM watch WHERE symbol=?',(s,)).fetchone()
+        if (row['exchange'] or '').upper()!=ex:
+            raise HTTPException(409,'This ticker is saved on another exchange. Review the saved stock first.')
+    return {'ok':True}
+
+@app.delete('/api/favorites/{symbol:path}')
+def remove_favorite(symbol:str,exchange:str=''):
+    with closing(db()) as c,c:
+        removed=c.execute("DELETE FROM watch WHERE symbol=? AND upper(exchange)=? AND enabled=0",
+                          (symbol.upper(),exchange.strip().upper())).rowcount
+        if not removed and c.execute('SELECT 1 FROM watch WHERE symbol=?',(symbol.upper(),)).fetchone():
+            raise HTTPException(409,'This stock is monitored or changed. Open its monitoring settings first.')
+    return {'ok':True}
+
 @app.post('/api/watch')
 def set_watch(w:Watch):
     try:s=check_symbol(w.symbol)
@@ -497,9 +528,9 @@ def record(symbol,message):
 def service_worker():
     return Response("""self.addEventListener('install',e=>e.waitUntil(self.skipWaiting()));self.addEventListener('activate',e=>e.waitUntil(clients.claim()));self.addEventListener('fetch',e=>{if(e.request.method==='GET'&&e.request.mode==='navigate')e.respondWith(fetch(e.request).catch(()=>new Response('<h1>TradeIntel is offline</h1><p>Reconnect to access market data.</p>',{headers:{'Content-Type':'text/html'}})))});self.addEventListener('push',e=>{let d={title:'TradeIntel AI',body:'New alert'};try{d=e.data.json()}catch(_){} e.waitUntil(self.registration.showNotification(d.title,{body:d.body,icon:'/app-icon/192.png',tag:'tradeintel-'+Date.now()}))});self.addEventListener('notificationclick',e=>{e.notification.close();e.waitUntil(clients.openWindow('/'))});""",media_type='application/javascript',headers={'Cache-Control':'no-cache'})
 @app.get('/manifest.json')
-def manifest():return {'name':'TradeIntel AI','short_name':'TradeIntel','start_url':'/','display':'standalone','background_color':'#0b1322','theme_color':'#302054','id':'/','scope':'/','description':'Personal market research terminal','icons':[{'src':f'/app-icon/{n}.png','sizes':f'{n}x{n}','type':'image/png','purpose':'any maskable'} for n in (192,512)]}
+def manifest():return {'name':'TradeIntel AI','short_name':'TradeIntel','start_url':'/','display':'standalone','background_color':'#f5f9fd','theme_color':'#10203e','id':'/','scope':'/','description':'Personal market research terminal','icons':[{'src':f'/app-icon/{n}.png','sizes':f'{n}x{n}','type':'image/png','purpose':'any maskable'} for n in (192,512)]}
 @app.get('/icon.svg')
-def icon():return Response('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 192 192"><rect width="192" height="192" rx="40" fill="#302054"/><path d="M30 140L75 90L105 110L160 42" fill="none" stroke="#68e5b3" stroke-width="15"/></svg>',media_type='image/svg+xml')
+def icon():return Response('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><rect width="64" height="64" rx="14" fill="#fff"/><g transform="translate(12 14)"><path fill="#00ad9d" d="M0 12 10 1h30L30 12Z"/><path fill="#007974" d="M12 15 24 3v22L12 36Z"/><path fill="#142849" d="M0 12 10 1h12L11 12Z"/></g></svg>',media_type='image/svg+xml')
 
 # V6 installable app shell; keep financial data network-only.
 @app.get('/app-icon/{size}.png')
@@ -511,11 +542,11 @@ def app_icon(size:int):
     for y in range(size):
         raw.append(0)
         for x in range(size):
-            u,v=x/size,y/size
-            col=(31+int(24*(1-v)),25+int(38*u),65+int(28*u))
-            for cx,top,bot in ((.32,.53,.75),(.50,.39,.75),(.68,.23,.75)):
-                if abs(u-cx)<.052 and top<v<bot:col=(90,232,179)
-                elif abs(u-cx)<.008 and top-.055<v<bot+.045:col=(168,239,219)
+            u,v=64*(x+.5)/size-12,64*(y+.5)/size-14
+            col=(255,255,255)
+            if 1<=v<=12 and 10*(12-v)/11<=u<=30+10*(12-v)/11:col=(0,173,157)
+            if 12<=u<=24 and 27-u<=v<=36-11*(u-12)/12:col=(0,121,116)
+            if 1<=v<=12 and 10*(12-v)/11<=u<=23-v:col=(20,40,73)
             raw.extend(col)
     png=b'\x89PNG\r\n\x1a\n'+chunk(b'IHDR',struct.pack('>IIBBBBB',size,size,8,2,0,0,0))+chunk(b'IDAT',zlib.compress(raw))+chunk(b'IEND',b'')
     return Response(png,media_type='image/png',headers={'Cache-Control':'public, max-age=86400'})
@@ -1491,11 +1522,61 @@ def paper_ticket_order(q:PaperTicketOrder):
         return paper_ticket.execute(db,s,e,q.side,q.quantity,q.order_type,q.limit,q.request_id,precision_quote(s,e),session)
     except ValueError as exc:raise HTTPException(400,str(exc))
 
+def _cached_asset(c, table, key):
+    row=c.execute(f'SELECT stamp,payload FROM {table} WHERE key=?',(key,)).fetchone()
+    if row:
+        try:
+            data=json.loads(row['payload'])
+            if isinstance(data,dict):return row['stamp'],data
+        except (ValueError,TypeError):pass
+    return 0,{}
+
+def _finite_price(value):
+    try:
+        v=float(value)
+        return v if math.isfinite(v) else None
+    except (ValueError,TypeError,OverflowError):return None
+
+def _watch_snapshot(c,r,live):
+    # Match exact provider cache keys, including the exchange. Never initiate I/O to a vendor.
+    symbol,exchange=r['symbol'],(r['exchange'] or '').upper()
+    args={'symbol':symbol}
+    if exchange:args['exchange']=exchange
+    def cached(ep,**kw):
+        return _cached_asset(c,'arm_cache',ep+':'+json.dumps({**args,**kw},sort_keys=True))
+    ts,q=cached('quote')
+    ft,f=_cached_asset(c,'finn_cache',f'quote:{exchange}:{symbol}')
+    ht,h=cached('time_series',interval='1day',outputsize=250)
+    meta=h.get('meta') or {}
+    if not isinstance(meta,dict):meta={}
+    name=q.get('name') or meta.get('name')
+    currency=q.get('currency') or meta.get('currency')
+    if ft>ts:ts,q=ft,f
+    quote=live.get((symbol,exchange))
+    daily=h.get('values') or []
+    if not isinstance(daily,list):daily=[]
+    values=[_finite_price(v.get('close')) for v in daily[:30][::-1] if isinstance(v,dict)]
+    values=[v for v in values if v and v>0]
+    change=_finite_price(q.get('percent_change'))
+    if quote:
+        currency=quote.get('currency') or 'USD'
+        # Do not attach a historical percent change to a streaming tick.
+        change=_finite_price(quote.get('percent_change'))
+    elif ts and _finite_price(q.get('close')):
+        quote=dict(price=_finite_price(q.get('close')),timestamp=_finite_price(q.get('timestamp')) or ts,
+                   provider=q.get('_provider','Twelve Data'),cached=True)
+        currency=q.get('currency') or currency
+    elif values:
+        quote=dict(price=values[-1],timestamp=ht,provider='Daily history',cached=True,historical=True)
+        change=None
+    return dict(r,name=name or q.get('name') or symbol,currency=currency,quote=quote,
+                percent_change=change,closes=values,history_cached_at=ht)
+
 @app.get('/api/signature/summary')
 def signature_summary():
     # Small cache-only dashboard response; avoids polling full simulator histories.
     with closing(db()) as c:
-        watch=[dict(r) for r in c.execute('SELECT symbol,exchange,enabled FROM watch ORDER BY enabled DESC,symbol LIMIT 10')]
+        watch=[dict(r) for r in c.execute('SELECT symbol,exchange,enabled FROM watch ORDER BY enabled DESC,symbol')]
         row=c.execute('SELECT id,state,cash,capital FROM sim_sessions WHERE parent_id IS NULL ORDER BY id DESC LIMIT 1').fetchone()
         result=None
         if row:
@@ -1503,4 +1584,5 @@ def signature_summary():
             orders=c.execute('SELECT COUNT(*) FROM sim_orders WHERE session=?',(row['id'],)).fetchone()[0]
             result=dict(row)|{'equity':row['cash']+value,'pnl':row['cash']+value-row['capital'],'positions':count,'orders':orders}
     available={(r['symbol'],r['exchange']):r['quote'] for r in realtime.status()['rows'] if r['state']=='receiving'}
-    return {'watch':[dict(r,quote=available.get((r['symbol'],r['exchange']))) for r in watch],'simulator':result}
+    with closing(db()) as c:
+        return {'watch':[_watch_snapshot(c,r,available) for r in watch],'simulator':result}
