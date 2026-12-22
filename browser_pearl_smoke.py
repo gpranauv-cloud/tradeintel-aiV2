@@ -16,7 +16,7 @@ from browser_support import navigate
 
 
 def run(base, password):
-    assert requests.get(base + '/version', timeout=3).json()['version'] == '8.1.0'
+    assert requests.get(base + '/version', timeout=3).json()['version'] == '8.2.0'
     assert requests.get(base + '/api/watch', timeout=3).status_code == 401
     assert requests.get(base + '/ui/pearl.js', allow_redirects=False, timeout=3).status_code == 303
     errors = []
@@ -95,7 +95,7 @@ def run(base, password):
         print('Settings, persistence, responsive navigation and logout passed.')
 
 
-if __name__=='__main__':
+def serve(run):
     with tempfile.TemporaryDirectory() as tmp, socket.socket() as sock:
         sock.bind(('127.0.0.1',0))
         port=sock.getsockname()[1]
@@ -119,3 +119,6 @@ if __name__=='__main__':
         finally:
             server.terminate()
             server.wait(timeout=15)
+
+if __name__=='__main__':
+    serve(run)
