@@ -865,7 +865,7 @@ function selectStock(s, e) {
   const observations = Promise.all([loadQuote(), loadDaily()]);
   if (!boot73)
     observations.then(() => {
-      if (selected.symbol === s && selected.exchange === e) loadNear72();
+      if (selected.symbol === s && selected.exchange === e && !(window.workspace?.mode==='Desk 5m' && workspace.US())) loadNear72();
     });
   window.selectionReady = observations;
   loadNews();
@@ -1448,7 +1448,7 @@ notifications76.innerHTML =
 let system76 = document.createElement('div');
 system76.className = 'panel';
 system76.innerHTML =
-  '<h2>System information</h2><p>Pearl 8.1.0 · Python / FastAPI · SQLite · Railway</p><p class="muted">Database path is configured by DB_PATH. Back up the persistent volume before upgrades.</p>';
+  '<h2>System information</h2><p>Pearl 8.2.0 · Python / FastAPI · SQLite · Railway</p><p class="muted">Database path is configured by DB_PATH. Back up the persistent volume before upgrades.</p>';
 let appearanceNode77 = document.createElement('div');
 appearanceNode77.className = 'appearance77';
 group76('settings', [
@@ -2142,6 +2142,7 @@ function simCurve783(d) {
     `<path d="M12 ${y(capital)}H530" stroke="currentColor" opacity=".35" stroke-dasharray="4 4"/><polyline points="${points}" fill="none" stroke="var(${a.at(-1) >= capital ? '--green' : '--red'})" stroke-width="2.2"/><circle cx="${x(a.length - 1)}" cy="${y(a.at(-1))}" r="3" fill="var(--purple)"/><text x="12" y="165" font-size="10" fill="currentColor" opacity=".7">Session start</text><text x="530" y="165" text-anchor="end" font-size="10" fill="currentColor" opacity=".7">Latest mark</text>`;
 }
 function renderSim783(d) {
+  window.desk82?.sim(d);
   let s = d.session,
     m = d.metrics,
     cfg = s?.config || {},
@@ -2158,7 +2159,7 @@ function renderSim783(d) {
     : '';
   simCurve783(d);
   $('simState783').textContent = s
-    ? `${s.state} · ${cfg.exploration ? 'Exploration · paper' : cfg.execution_mode === 'live' ? 'Live' : 'Legacy scheduled'}`
+    ? `${s.state} · ${cfg.exploration ? 'Exploration · paper' : cfg.precision ? cfg.precision_mode+' · paper' : cfg.execution_mode === 'live' ? 'Live' : 'Legacy scheduled'}`
     : 'Ready';
   $('simEquityNote783').textContent = s ? 'Session #' + s.id : 'Session start';
   if (d.live_health?.simulator_error || d.live_health?.dropped)
@@ -2239,7 +2240,7 @@ $('simInspect783').onchange = () => renderSimChecks783(simData76);
 $('simCapital').addEventListener('input', () => {
   if (simData76 && !simData76.session) renderSim783(simData76);
 });
-// V8.1.0: opt-in data provider controls and bounded live evaluation.
+// V8.2.0: opt-in data provider controls and bounded live evaluation.
 let enginePanel = document.createElement('div');
 enginePanel.className = 'panel';
 enginePanel.innerHTML = `<h2>Unified data engine</h2><p class="muted">US feed routing · Twelve Data historical analysis retained; new simulator sessions share the live engine. Alpaca Basic: IEX only. No brokerage orders.</p><p id="engineStatus">Loading…</p><label><input type="checkbox" id="engineEnabled"> Enable Alpaca</label><label>Preferred US stream <select id="enginePreference"><option>Finnhub</option><option>Alpaca</option><option>Automatic</option></select></label><label><input type="checkbox" id="engineFallback"> Controlled fallback (two feeds while enabled; Automatic also compares both)</label><label><input type="checkbox" id="engineHistory"> Enable separate IEX historical evaluation</label><div class="grid"><label>Alpaca symbol cap<input type="number" id="engineCap" min="1" max="10"></label><label>REST daily cap<input type="number" id="engineDaily" min="0" max="1000"></label><label>REST rolling minute cap<input type="number" id="engineMinute" min="1" max="100"></label></div><button id="engineSave">Save & reconnect</button> <button id="engineReload">Refresh</button><p id="engineMessage" class="muted"></p><h3>Provider evaluation · selected US stock</h3><p class="muted">60-second comparison of observed trades; one concurrent test, shares existing connections. Results are not consolidated market coverage.</p><button id="engineCompare">Start comparison</button> <button id="engineCancel">Stop</button><pre id="engineResults" style="white-space:pre-wrap;overflow-wrap:anywhere"></pre><h3>IEX historical sample</h3><select id="engineTf"><option>15min</option><option>1h</option><option selected>1day</option><option>1week</option><option>1month</option></select> <button id="engineHistoryTest">Fetch sample</button><p id="engineHistoryResult" class="muted"></p>`;
@@ -2342,7 +2343,7 @@ window.addEventListener('pagehide', stopCompare7812);
 document.addEventListener('visibilitychange', () => {
   if (document.hidden) stopCompare7812();
 });
-// V8.1.0: one chart workspace; separate, non-overlapping source segments.
+// V8.2.0: one chart workspace; separate, non-overlapping source segments.
 const proAPI = window.TradeProChart;
 const proPanel = document.createElement('div');
 proPanel.id = 'proPanel7813';
@@ -2953,7 +2954,7 @@ show = function (t) {
     if (proPanel.classList.contains('proExpanded')) $('proExpand').click();
   }
 };
-// V8.1.0: cache-only UI refresh; never makes upstream price requests.
+// V8.2.0: cache-only UI refresh; never makes upstream price requests.
 let rtBusy = false,
   rtInit = false,
   rtLastForm = null,
@@ -3134,7 +3135,7 @@ $('simProfile784').onchange = () => {
   profile784();
 };
 profile784();
-// V8.1.0: cache-only competition and prospective forecast display.
+// V8.2.0: cache-only competition and prospective forecast display.
 const arenaPalette785 = ['#6448b7', '#4ed3a9', '#70b5f2', '#e2b76b', '#e88ba2'];
 function arenaEstimate785() {
   let n = document.querySelectorAll('#simStrategies784 input:checked').length,
@@ -3274,12 +3275,12 @@ function renderArena785(d) {
         .join('')
     : '<p class="muted">No forecasts recorded yet.</p>';
 }
-// V8.1.0 — decision-first workspace. The original application controls and handlers remain in place.
+// V8.2.0 — decision-first workspace. The original application controls and handlers remain in place.
 (() => {
   'use strict';
-  const modes = ['Scalping', 'Intraday', 'Swing', 'Positional'],
+  const modes = ['Desk 5m', 'Scalping', 'Intraday', 'Swing', 'Positional'],
     profiles = ['Conservative', 'Balanced', 'Aggressive'];
-  let mode786 = 'Intraday',
+  let mode786 = 'Desk 5m',
     profile786 = 'Balanced',
     prepared786 = null,
     precisionBusy = false,
@@ -3495,7 +3496,7 @@ function renderArena785(d) {
   setSimView('Session');
   const simPrecision = document.createElement('div');
   simPrecision.className = 'compactDetails786';
-  simPrecision.innerHTML = `<h3>Entry engine</h3><label><input type="checkbox" id="simExplore8" checked> Exploration — experimental paper trades</label><p>Five-minute momentum or recovery; 1:1 minimum net reward/risk. Maximum 2% risk and 30% allocation. Arena disabled in this mode.</p><label><input type="checkbox" id="simPrecision786"> Use shared precision engine (experimental)</label><label style="display:block;margin-top:8px">Precision mode <select id="simPrecisionMode786"><option>Intraday</option><option>Scalping</option></select></label><p class="muted">Requires completed multi-timeframe candles. Plans are valid for up to two minutes; fresh trade events can enter during a valid plan. Start with one or two stocks to conserve historical credits.</p>`;
+  simPrecision.innerHTML = `<h3>Entry engine</h3><label><input type="checkbox" id="simExplore8"> Exploration — experimental paper trades</label><p>Five-minute momentum or recovery; 1:1 minimum net reward/risk. Maximum 2% risk and 30% allocation. Arena disabled in this mode.</p><label><input type="checkbox" id="simPrecision786" checked> Use shared precision engine (experimental)</label><label style="display:block;margin-top:8px">Precision mode <select id="simPrecisionMode786"><option>Desk 5m</option><option>Intraday</option><option>Scalping</option></select></label><p class="muted">Desk 5m uses the intraday desk rules. Entry still depends on fees, slippage and available capital.</p>`;
   $('simProfile784').closest('label').after(simPrecision);
   if (![...$('simInterval').options].some((o) => o.value === '1'))
     $('simInterval').prepend(new Option('1 minute · precision only', '1'));
@@ -3504,10 +3505,17 @@ function renderArena785(d) {
       n = Array.from({ length: 5 }, (_, i) => $('simTicker' + i).value.trim()).filter(Boolean).length,
       cycles = Math.ceil(390 / Math.max(1, +$('simInterval').value));
     if (!enabled && +$('simInterval').value < 5) $('simInterval').value = '5';
+    const desk=enabled && $('simPrecisionMode786').value==='Desk 5m';
+    if(desk) {
+      $('simInterval').value='5';
+      const profile=$('simProfile784').value;
+      $('simProfileInfo784').textContent='5 minutes · minimum net reward/risk '+({Conservative:2,Balanced:1.5,Aggressive:1.2}[profile])+':1 · confirmed close and fresh trade';
+    }else profile784();
+    $('simInterval').disabled=desk;
     $('simPrecisionMode786').disabled = !enabled;
     $('simInterval').querySelector('option[value="1"]').disabled = !enabled;
     let old = $('simEstimate');
-    old.textContent = enabled
+    old.textContent = desk ? `Desk 5m · up to ${n*78} scheduled checks per session. One history request per cache miss.` : enabled
       ? `Up to ${n * cycles} setup evaluations per regular session; up to five history datasets per uncached setup. Cache and API budgets apply; one-minute cadence can exhaust free quotas.`
       : `Up to ${n * Math.ceil(390 / +$('simInterval').value)} scheduled legacy evaluations per session; shared live subscriptions and cached history.`;
   }
@@ -3554,6 +3562,7 @@ function renderArena785(d) {
   function displayPrecision(d) {
     prepared786 = d;
     window.tradePrecision786 = d;
+    window.desk82?.render();
     for (let root of [mainDecision, chartDecision]) {
       let get = (c) => root.querySelector('.' + c),
         r = d?.selected || {},
@@ -3632,6 +3641,7 @@ function renderArena785(d) {
   function setDecisionStatus(text) {
     for (let root of [mainDecision, chartDecision])
       root.querySelector('.precisionStatus786').textContent = text || '';
+    if ($('notice82')) $('notice82').textContent=text || '';
   }
   async function pollPrecision(force = false) {
     if (precisionBusy || (!force && !['overview', 'charts'].includes(tab)) || (!force && document.hidden)) return;
@@ -3645,7 +3655,7 @@ function renderArena785(d) {
     }
     if (!force && !prepared786?.prepared) return;
     let e = epoch,
-      seq = seq786;
+      seq = ++seq786;
     try {
       let d = await api(precisionPath());
       if (e === epoch && seq === seq786 && !precisionBusy) displayPrecision(d);
@@ -3659,8 +3669,8 @@ function renderArena785(d) {
     precisionBusy = true;
     let e = epoch,
       seq = ++seq786;
-    setDecisionStatus('Fetching the selected mode’s completed candles through the resource manager.');
-    displayPrecision({ decision: 'DATA UNAVAILABLE', reason: 'Preparing the multi-timeframe setup…' });
+    setDecisionStatus('');
+    displayPrecision({ decision: 'DATA UNAVAILABLE', reason: 'Preparing the selected setup…' });
     try {
       let d = await api('/api/precision', 'POST', { ...query(), mode: mode786, profile: profile786 });
       if (e === epoch && seq === seq786) {
@@ -3922,7 +3932,7 @@ function renderArena785(d) {
     let rows = opportunityRows.filter(
       (a) =>
         filter786 === 'All' ||
-        (filter786 === 'Eligible' ? a.decision === 'BUY NOW' : a.decision?.startsWith('BUY ON')),
+        (filter786 === 'Eligible' ? a.decision === 'BUY NOW' : (a.decision?.startsWith('BUY ON') || a.decision==='WATCH CLOSE')),
     );
     $('opportunityRows786').innerHTML =
       rows
@@ -4029,14 +4039,14 @@ function renderArena785(d) {
   setInterval(() => {
     if (
       prepared786?.prepared &&
-      prepared786.expires <= Date.now() / 1000 &&
+      (prepared786.expires <= Date.now() / 1000 || (prepared786.fresh && Date.now()/1000-prepared786.quote_time>30)) &&
       prepared786.decision !== 'DATA UNAVAILABLE' &&
       prepared786.decision !== 'AVOID'
     )
       displayPrecision({
         ...prepared786,
         decision: 'DATA UNAVAILABLE',
-        reason: 'Setup expired. Analyze again to refresh completed candles.',
+        reason: prepared786.expires <= Date.now()/1000 ? 'Setup expired. Analyze again to refresh completed candles.' : 'Last trade is over 30 seconds old.',
         fresh: false,
       });
     if (tab === 'overview' && !prepared786?.chart?.length) paintOverviewChart();
@@ -4459,8 +4469,10 @@ function renderArena785(d) {
     showPaper8(t);
     if (t === 'portfolio') loadPaper8();
     if (t === 'overview') refreshMini8();
+    window.desk82?.navigate();
   };
   loadPaper8();
   setInterval(refreshMini8, 15000);
-  window.workspace = { refreshMini8, analyzePrecision, canShowLevels, paintOverviewChart, US };
+  window.workspace = { get mode(){return mode786}, get profile(){return profile786},
+    get busy(){return precisionBusy}, armEntry, loadOpportunities, pollPrecision, refreshMini8, analyzePrecision, canShowLevels, paintOverviewChart, US };
 })();
