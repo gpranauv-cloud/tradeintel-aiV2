@@ -396,6 +396,8 @@
   window.paintPearlWatch = (rows) => {
     watchReady = true;
     watchRows = rows;
+    window.deskWatch82=rows;
+    window.desk82?.changed();
     updateHTML(
       'watchTable',
       rows.length
@@ -609,10 +611,10 @@
     b.textContent = 'Analyzing…';
     hero.classList.add('busy');
     try {
-      await window.selectionReady;
+      if (workspace.mode !== 'Desk 5m') await window.selectionReady;
       if (seq !== analysisSeq) return;
       // Only an explicit request prepares the multi-timeframe setup; never fan out on a list refresh.
-      if (workspace.US() && tab === 'overview' && daily) await workspace.analyzePrecision();
+      if (workspace.US() && tab === 'overview' && (daily || workspace.mode==='Desk 5m')) await workspace.analyzePrecision();
     } finally {
       if (seq === analysisSeq) {
         b.disabled = false;
