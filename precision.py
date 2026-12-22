@@ -9,6 +9,7 @@ import pandas as pd
 from strategies import NAMES, PROFILES
 
 MODES = {
+    'Desk 5m': dict(trigger='5min',setup='5min',context='5min',macro='5min',rr=1.5,lifetime=300),
     'Scalping': dict(trigger='1min', setup='5min', context='15min', macro='1h', rr=1.5, lifetime=120),
     'Intraday': dict(trigger='1min', setup='15min', context='1h', macro='1day', rr=1.5, lifetime=120),
     'Swing': dict(trigger='1h', setup='4h', context='1day', macro='1week', rr=2., lifetime=3600),
@@ -100,6 +101,9 @@ def pivots(rows):
 def prepare(datasets,mode,session,now,symbol,exchange,profile='Balanced',enabled=NAMES,adaptive=True):
     if mode not in MODES or profile not in PROFILES:raise ValueError('Unsupported precision mode/profile')
     if session.get('state')!='open':raise ValueError('Regular market session closed; no fresh entry plan')
+    if mode=='Desk 5m':
+        from intraday import prepare as desk
+        return desk(datasets,session,now,symbol,exchange,profile,enabled,adaptive)
     spec=MODES[mode]; intraday=mode in ('Scalping','Intraday'); op=datetime.fromisoformat(session['start']).timestamp(); end=datetime.fromisoformat(session['end']).timestamp()
     closed={}; stats={}; status={}
     for frame in frames_for(mode):
@@ -172,6 +176,9 @@ def decide(plan,quote,now,session_open=True):
     """Re-evaluate the same frozen setup on a fresh, real provider observation."""
     q=quote or {}; p=q.get('price'); ts=q.get('timestamp'); provider=q.get('provider');
     fresh=(positive(p) and finite(ts) and 0<=now-ts<=30 and plan['session_start']<=ts<plan['session_end'] and provider in ('Finnhub','Alpaca') and q.get('currency')=='USD' and not q.get('cache_stale') and q.get('symbol',plan['symbol'])==plan['symbol'])
+    desk = plan['mode']=='Desk 5m'
+    if desk:
+        fresh = fresh and ts>=plan['closed_at'] and q.get('exchange',plan['exchange'])==plan['exchange']
     valid=bool(session_open and plan['session_start']<=now<plan['expires'] and now<plan['session_end'])
     results=[]
     for r in plan['candidates']:
@@ -183,14 +190,22 @@ def decide(plan,quote,now,session_open=True):
     eligible=[r for r in results if r['eligible']]
     ready=[r for r in results if r['ready'] and positive(p) and p<r['entry_floor'] and p> (r['stop'] or p)]
     best=(max(eligible,key=lambda r:r['current_rr']) if plan['adaptive'] else eligible[0]) if eligible else (max(ready,key=lambda r:r['score']) if ready else max(results,key=lambda r:r['score'],default=None))
+    pending = next((r for r in results if desk and r['strategy']=='Breakout'
+                    and r['failed'] and set(r['failed']) <= {'Close above range','Price in entry zone','Current reward/risk'}
+                    and fresh and r['stop']<p<=r['entry_ceiling'] and p>=plan['vwap']),None)
     if not session_open or not plan['session_start']<=now<plan['session_end']:decision,reason='AVOID','Regular session closed; no new entry.'
     elif not valid:decision,reason='DATA UNAVAILABLE','Setup expired. Refresh completed candles before a new entry.'
     elif not fresh:decision,reason='DATA UNAVAILABLE','No fresh observed USD trade within 30 seconds. Check provider, exchange and streaming capacity.'
     elif eligible:decision,reason='BUY NOW',best['strategy']+': all configured rule checks passed at the observed trade. Verify bid/ask and costs before acting.'
     elif ready:decision,reason=('BUY ON BREAKOUT' if best['kind']=='breakout' else 'BUY ON DIP'),f"Conditional {best['strategy'].lower()}: price must reach the entry zone while confirmation remains valid."
-    elif best and best['kind']=='dip' and best['target'] and positive(p) and p>best['watch_price'] and p> (best['stop'] or p) and all(best['checklist'].get(k) for k in ('Higher timeframe not jointly bearish','Valid stop geometry','Reward/risk at zone ceiling')):
+    elif pending:
+        best=pending
+        decision,reason='WATCH CLOSE',f"Needs a completed 5m close above ${best['trigger']:.5g}. Recheck on the next bar."
+    elif not desk and best and best['kind']=='dip' and best['target'] and positive(p) and p>best['watch_price'] and p> (best['stop'] or p) and all(best['checklist'].get(k) for k in ('Higher timeframe not jointly bearish','Valid stop geometry','Reward/risk at zone ceiling')):
         decision,reason='BUY ON DIP',f"Watch {best['watch_price']:.4g} for a new support test and recovery; no entry is confirmed. Refresh after a new candle."
     else:decision,reason='AVOID','No eligible setup: '+(', '.join(best['failed'][:4]) if best else 'no enabled strategy')+'.'
+    if desk and best and decision=='AVOID' and positive(p) and p>best['entry_ceiling']:
+        reason='Price above entry zone. Reassess after the next close.'
     return {**{k:v for k,v in plan.items() if k!='candidates'},'decision':decision,'reason':reason,'price':p if fresh else None,'quote_time':ts if fresh else None,'provider':provider if fresh else None,'fresh':bool(fresh),'evaluated_at':now,'strategy_results':results,'selected':best,'buy_now':'BUY WATCH' if decision=='BUY NOW' else 'WAIT','sell_now':'MONITOR','arena_eligible':bool(valid and fresh)}
 
 
