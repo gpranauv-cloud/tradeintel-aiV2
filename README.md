@@ -1,16 +1,29 @@
-# TradeIntel AI 8.1.0 · Pearl
+# TradeIntel AI 8.2.0 · Pearl
 
-Pearl brings the white, teal and navy interface to the existing single-user TradeIntel service. Install one package. The full package contains the complete source. The patch applies to an unmodified 8.0.1 project.
+Pearl brings the white, teal and navy interface to the existing single-user TradeIntel service. Install one package. The full package contains the complete source. The patch applies to an unmodified 8.1.0 project.
 
 ## Upgrade an existing Railway installation
 
 1. Take a consistent backup of your SQLite database and record the deployed revision. Keep the current volume, mount path, environment variables and app password. The Docker default database is `/data/tradeintel.db`.
-2. Unzip the patch over the project root, beside `app.py`. Keep the directory structure. For a clean source checkout, use the full ZIP instead. Both contain the updated Dockerfile, `index.html`, `ui/pearl.css`, `ui/terminal.js` and `ui/pearl.js`. Commit and deploy the files together.
-3. Use the existing Docker build, persistent database and single web process. The included Dockerfile listens on port 8000. Keep HTTPS enabled for the secure session cookie. No new keys or database migration are required for 8.0.1.
-4. Verify that `/version` returns `8.1.0`. Reload the dashboard. If asked, sign in as `trader` using your existing `APP_PASSWORD`. Check the saved watchlist, alert states, tracked holdings and simulator session before starting anything new.
+2. Unzip the patch over the project root, beside `app.py`. Keep the directory structure. For a clean source checkout, use the full ZIP instead. Include the new intraday.py and ui/desk.js and replace every other file in the patch. Do not delete files absent from the patch. Commit and deploy the files together.
+3. Use the existing Docker build, persistent database and single web process. The included Dockerfile listens on port 8000. Keep HTTPS enabled for the secure session cookie. No new keys or database migration are required for 8.1.0.
+4. Verify that `/version` returns `8.2.0`. Reload the dashboard. If asked, sign in as `trader` using your existing `APP_PASSWORD`. Check the saved watchlist, alert states, tracked holdings and simulator session before starting anything new.
 5. In **PS → Resources** check the operating mode, budget and provider status. Open **Alerts** and check monitoring and delivery independently. If you use push or Telegram, use the notification test on your own installation and confirm receipt on the device.
 
-To roll back, deploy your previous 8.0.1 source with its original UI and the same volume. Keep the backup separate from the live volume.
+To roll back, deploy your previous 8.1.0 source with its original UI and the same volume. Keep the backup separate from the live volume.
+
+## Intraday desk · US paper signals
+
+**Overview → Open intraday desk** switches an existing saved preference to **Desk 5m**. Fresh installations use Desk 5m for supported US symbols. Select NASDAQ, NYSE or NYSE ARCA explicitly. Other modes remain in Settings and Analysis. Saving a favorite leaves paid scans off.
+
+1. Configure Twelve Data five-minute OHLCV access and either Finnhub or Alpaca streaming for the chosen symbol. In Resources review mode, credits, real-time subscription capacity and provider status. Development mode blocks external requests. Desk 5m makes no language-model requests. Existing optional AI research and provider charges remain separate.
+2. During the regular session, use **Analyze 5m** for a single-symbol check. The first evaluation needs four completed bars (20 minutes) plus 24 completed bars in history for the indicators. Desk 5m fetches one historical frame per cache miss. The global stock search and other tabs can make their own requests. Feed health and the strip reuse observations. If data are delayed, missing, or the instrument doesn't match, check Feed health and Resources before changing any thresholds.
+3. The desk compares the latest completed close with the previous range, recovery, trend and volume. VWAP is a volume-weighted approximation from complete regular-session candles. Relative volume compares the last bar to the previous 20 bars, including earlier sessions when needed. The 1m and 15m buttons change the historical chart only. Signals always use 5m. A price touch alone cannot confirm a breakout.
+4. **Entry eligible** requires a matching USD trade observed at or after the confirmation close and at most 30 seconds old, within the entry band and above or at VWAP. Setups expire at the next bar boundary or regular close. **Watch breakout** can run a one-time recheck in this visible Overview after the next close. Leaving the view, closing the page or switching stocks cancels the recheck. **Arm entry alert** uses existing server monitoring for a confirmed setup until expiry. Enable background monitoring, automatic alerts and Economy or Active first. Confirm subscription in Alerts. A new qualifying tick is required. Test actual notification delivery separately.
+5. **Discover → Scan** checks the selected ticker and up to three eligible favorites, subject to quotas. It can open temporary streams while Discover is visible. It ranks by rule state. Leaving Discover releases additional foreground subscriptions. It does not continuously rescan history. The separate prepared opportunities list uses the plan cache.
+6. New simulator setups default to shared precision, Desk 5m, Balanced. Existing sessions keep their saved settings. For a comparable test use the same profile and strategies on both sides. Choose Economy or Active, start a new paper session and check its feed. Each five-minute plan is evaluated on fresh trades until expiration. Data failures, fees, slippage, allocation, daily loss limits and duplicate-entry checks can prevent fills even after an eligible signal. The skip chart groups recorded WAIT decisions by primary reason. Missing trades before evaluation appear in session status separately. No minimum trade frequency is enforced.
+
+**Limits.** This is experimental long-only paper analysis. The app does not route orders. Swing highs provide target references. When no higher swing exists, Balanced and Aggressive may show a modeled target based on stop distance. Conservative requires a swing high. Modeled targets do not predict future prices. Check spreads and execution costs independently. The simulator can carry positions overnight and does not force liquidation on session finish. No live-market, profitability or push-delivery validation is implied.
 
 ## New installation or local run
 
@@ -29,7 +42,7 @@ A new database starts in Development mode with external requests paused. The pre
 
 ## Checks
 
-From the source directory, run `python -m unittest discover` and `node test_pro_chart.js`. Optional browser checks require Playwright with Chromium. Set `CHROMIUM_PATH` to a browser executable if needed. Run `python browser_pearl_smoke.py` for a local server, temporary database, login, watchlist, alert creation and removal, responsive navigation and logout. The other five browser scripts use simulated feeds and local fixtures. They do not confirm provider entitlements or device delivery.
+From the source directory, run `python -m unittest discover` and `node test_pro_chart.js`. Optional browser checks require Playwright with Chromium. Set `CHROMIUM_PATH` to a browser executable if needed. Run `python browser_pearl_smoke.py` for a local server, temporary database, login, watchlist, alert creation and removal, responsive navigation and logout. Run `python browser_desk_smoke.py` for the new visual states. The other browser scripts use simulated feeds and local fixtures. They do not confirm provider entitlements or device delivery.
 
 ---
 
