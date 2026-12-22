@@ -60,6 +60,9 @@ CREATE TABLE IF NOT EXISTS arm_pause(id INTEGER PRIMARY KEY CHECK(id=1), until R
             with closing(self.db()) as c,c:
                 old=c.execute('SELECT * FROM arm_cache WHERE key=?',(key,)).fetchone()
                 ttl=86400 if ep=='symbol_search' else (300 if d['mode']!='active' else 120) if ep=='quote' else {'1min':60,'5min':300,'15min':900,'30min':1800,'1h':3600,'4h':14400,'1day':21600,'1week':86400,'1month':86400}.get(p.get('interval'),900)
+                # Never promote a cached forming bar to a confirmed 5m close.
+                if old and ep=='time_series' and p.get('interval')=='5min' and int(old['stamp']//300)!=int(now//300):
+                    ttl=0
                 if old and now-old['stamp']<ttl and not (kind=='simulator' and (d['mode'] not in ('economy','active') or self.market(s,e)!='open')) and not (kind in ('scan','alerts','discover') and not self.allowed(kind,s,e)):
                     self.log(c,ep,s,'cache');data=json.loads(old['payload'])
                     if d['mode']=='development' and ep=='quote':data['_arm_stale']=True
