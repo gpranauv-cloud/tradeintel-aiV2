@@ -18,7 +18,7 @@ from fastapi import Request
 from fastapi.responses import RedirectResponse, JSONResponse, Response
 from urllib.parse import parse_qs
 COOKIE = 'tradeintel_session'
-RELEASE = '8.1.0'
+RELEASE = '8.2.0'
 PUBLIC = {'/version','/login','/sw.js','/manifest.json','/icon.svg','/app-icon/192.png','/app-icon/512.png'}
 LOGIN_HTML = """<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>TradeIntel AI · Sign in</title><link rel="manifest" href="/manifest.json"><link rel="apple-touch-icon" href="/app-icon/192.png"><style>
 *{box-sizing:border-box}body{margin:0;display:grid;place-items:center;background:#f5f9fd;color:#10203e;min-height:100dvh;font:16px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",Arial,sans-serif;padding:18px}
@@ -1000,7 +1000,9 @@ def sim_create(q:SimConfig):
         if cfg['exploration']:
             cfg.update(precision=False,arena=False,validation=False)
             if cfg['risk_pct']>2 or cfg['allocation_pct']>30:raise ValueError('Exploration caps: 2% risk, 30% allocation')
-        if cfg['precision_mode'] not in ('Scalping','Intraday'):raise ValueError('Precision simulator supports Scalping and Intraday')
+        if cfg['precision_mode'] not in ('Scalping','Intraday','Desk 5m'):raise ValueError('Unsupported simulator mode')
+        if cfg['precision'] and cfg['precision_mode']=='Desk 5m':
+            cfg['interval']=5
         if cfg['interval']<5 and not cfg['precision']:raise ValueError('Legacy strategy interval must be at least five minutes')
         if cfg['profile'] not in PROFILES or any(x not in NAMES for x in cfg['strategies']) or len(set(cfg['strategies']))!=len(cfg['strategies']):raise ValueError('Invalid strategy configuration')
         for item in cfg['stocks']:
@@ -1320,7 +1322,9 @@ def precision_market(s,e):
 def precision_prepare(s,e,mode,profile='Balanced',strategies=NAMES,adaptive=True):
     s,e,session=precision_market(s,e)
     if mode not in precision.MODES or profile not in PROFILES:raise ValueError('Unsupported trading mode or profile')
-    if session.get('state')!='open':raise ValueError('Regular market session closed; precision entry analysis is unavailable.')
+    if session.get('state')!='open':raise ValueError('Regular market session closed or unavailable.')
+    if mode=='Desk 5m' and time.time()<datetime.fromisoformat(session['start']).timestamp()+1200:
+        raise ValueError('Opening range forming · need four closed 5m candles')
     key=precision_key(s,e,mode,profile,strategies,adaptive)
     with precision_lock:
         cached=precision_cache.get(key)
@@ -1338,14 +1342,17 @@ def precision_prepare(s,e,mode,profile='Balanced',strategies=NAMES,adaptive=True
         while len(precision_cache)>40:precision_cache.popitem(last=False)
     return plan
 
-def precision_quote(s,e):
+def precision_quote(s,e,diagnostics=False):
     # Reuse only an existing foreground or background subscription; do not create a new one.
     cfg=data_engine.config();preferred='Alpaca' if cfg['preference']=='Alpaca' else 'Finnhub'
     names=[preferred]+([n for n in data_engine.streams if n!=preferred] if cfg['fallback'] or cfg['preference']=='Automatic' else [])
     names=[n for n in names if data_engine.allowed(n) and s in data_engine.streams[n].refs]
     if not names:return None
     d=data_engine.snapshot(s,None,names,realtime.active.get((s,e)))
-    if d.get('state')!='receiving' or not d.get('tick'):return None
+    if not d.get('tick'):return None
+    if d.get('state')!='receiving':
+        if diagnostics:return dict(timestamp=d['tick'].get('timestamp'),provider=d['provider'],cache_stale=True)
+        return None
     return {**d['tick'],'provider':d['provider'],'currency':'USD','feed':d.get('feed')}
 
 def precision_read(s,e,mode,profile):
@@ -1501,7 +1508,7 @@ def precision_opportunities(mode:str='Intraday',profile:str='Balanced'):
             r=d.get('selected') or {}
             rows.append({k:d.get(k) for k in ('symbol','exchange','decision','price','reason','expires','quote_time','provider')}|{'strategy':r.get('strategy'),'entry_floor':r.get('entry_floor'),'entry_ceiling':r.get('entry_ceiling'),'target':r.get('target'),'stop':r.get('stop')})
         except ValueError:continue
-    rank={'BUY NOW':0,'BUY ON BREAKOUT':1,'BUY ON DIP':1,'AVOID':2,'DATA UNAVAILABLE':3}
+    rank={'BUY NOW':0,'BUY ON BREAKOUT':1,'BUY ON DIP':1,'WATCH CLOSE':1,'AVOID':2,'DATA UNAVAILABLE':3}
     return {'rows':sorted(rows,key=lambda r:rank.get(r['decision'],4)),'scope':'Prepared setups only; not a market-wide scanner. No upstream requests.'}
 
 # Signature manual paper ticket: independent of autonomous strategy records.
@@ -1586,3 +1593,41 @@ def signature_summary():
     available={(r['symbol'],r['exchange']):r['quote'] for r in realtime.status()['rows'] if r['state']=='receiving'}
     with closing(db()) as c:
         return {'watch':[_watch_snapshot(c,r,available) for r in watch],'simulator':result}
+
+# Pearl desk. Bounded cache-only reads, independent of provider credit budgets.
+class DeskBoard(BaseModel):
+    stocks:list[Query]=Field(max_length=4)
+    profile:str='Balanced'
+
+@app.post('/api/desk/board')
+def desk_board(q:DeskBoard):
+    if q.profile not in PROFILES:
+        raise HTTPException(400,'Unknown profile')
+    rows=[]
+    for item in q.stocks:
+        s,e=item.symbol.upper(),item.exchange.strip().upper()
+        if not eligible(s,e):
+            continue
+        _,_,clock=precision_market(s,e)
+        now=time.time()
+        opened=clock.get('state')=='open'
+        quote=precision_quote(s,e,diagnostics=True) if opened and arm.config()['mode']!='development' else None
+        with precision_lock:
+            plan=precision_cache.get(precision_key(s,e,'Desk 5m',q.profile))
+        result=precision.decide(plan,quote,now,opened) if plan else {}
+        stamp=(quote or {}).get('timestamp')
+        fresh=bool(opened and quote and precision.positive(quote.get('price')) and precision.finite(stamp)
+                   and datetime.fromisoformat(clock['start']).timestamp()<=stamp<=now and now-stamp<=30
+                   and quote.get('symbol',s)==s and quote.get('exchange',e)==e and quote.get('currency')=='USD'
+                   and not quote.get('cache_stale'))
+        state=('Closed' if clock.get('state')=='closed' else 'Session unknown' if not opened else
+               'Fresh' if fresh else 'Stale' if stamp else 'No stream')
+        valid=bool(plan and opened and now<plan['expires'])
+        rows.append(dict(symbol=s,exchange=e,state=state,provider=(quote or {}).get('provider'),
+             age=round(now-stamp,1) if precision.finite(stamp) else None,quote_time=stamp,
+             price=quote['price'] if fresh else None,expires=plan['expires'] if plan else None,
+             decision=result.get('decision') if valid and fresh else None,
+             closes=[b['close'] for b in plan['chart'][-24:]] if plan else [],
+             closed_at=plan.get('closed_at') if plan else None,
+             reason=result.get('reason'),valid=valid))
+    return {'rows':rows,'as_of':time.time()}
