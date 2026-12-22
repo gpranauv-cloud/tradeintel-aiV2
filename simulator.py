@@ -7,7 +7,7 @@ from zoneinfo import ZoneInfo
 import validation
 import precision
 
-VERSION='8.0.0'
+VERSION='8.2.0'
 class Simulator:
     def __init__(self,db,market,quote,analysis,permitted,deadline=None):
         self.db=db; self.market=market; self.quote=quote; self.analysis=analysis; self.permitted=permitted; self.deadline=deadline; self.lock=threading.Lock(); self.live_quote=None; self.live_windows={}; self.execution_lock=threading.RLock(); self.live_holds={}; self.forecast_due={}; self.next_open=None; self.precision_plans={}; self.precision_attempts={}; self.precision_generation=0
@@ -93,7 +93,11 @@ CREATE TABLE IF NOT EXISTS sim_observations(session INTEGER,symbol TEXT,stamp RE
                 with self.execution_lock,closing(self.db()) as c,c:
                     validation.expire(c,sid,now);self.refresh_live_holds(c)
             with closing(self.db()) as c,c:c.execute("UPDATE sim_predictions SET outcome='Missed',evaluated=? WHERE (session=? OR session IN (SELECT id FROM sim_sessions WHERE parent_id=?)) AND outcome='Pending' AND due<?",(now,sid,sid,now-1080))
-            with closing(self.db()) as c,c:c.execute('UPDATE sim_sessions SET next_cycle=? WHERE id=?',(now+(min(cfg['interval'],1) if cfg.get('precision') else cfg['interval'])*60,sid))
+            next_cycle=now+(min(cfg['interval'],1) if cfg.get('precision') else cfg['interval'])*60
+            if cfg.get('precision') and cfg.get('precision_mode')=='Desk 5m':
+                next_cycle=(now//300+1)*300+3
+            with closing(self.db()) as c,c:
+                c.execute('UPDATE sim_sessions SET next_cycle=? WHERE id=?',(next_cycle,sid))
             generation=self.precision_generation
             errors=[]; observed=0; open_count=0; attempted=0; fresh_count=0
             for item in cfg['stocks']:
@@ -134,7 +138,7 @@ CREATE TABLE IF NOT EXISTS sim_observations(session INTEGER,symbol TEXT,stamp RE
                             with self.execution_lock:self.precision_plans.pop((sid,sym,ex),None)
                         self.observe_group(sid,sym,q,a,cl);observed+=1
                 except Exception as exc:errors.append(sym+': '+str(exc)[:140])
-            if cfg.get('execution_mode')=='live' and open_count and not observed:
+            if cfg.get('execution_mode')=='live' and open_count and (not observed or (cfg.get('precision_mode')=='Desk 5m' and errors)):
                 # Missing live observations retry promptly; data/API failures back off.
                 with closing(self.db()) as c,c:c.execute("UPDATE sim_sessions SET next_cycle=? WHERE id=? AND state='running'",(time.time()+(60 if attempted else 15),sid))
             self.note(sid,('; '.join(errors) if errors else (f'{observed} entry evaluations; waiting for next analysis cycle' if open_count else 'Regular market session closed or calendar unavailable; no requests made'))[:900])
@@ -298,7 +302,7 @@ CREATE TABLE IF NOT EXISTS sim_observations(session INTEGER,symbol TEXT,stamp RE
                 if not signature:
                     self.precision_attempts.pop(key,None);continue
                 previous=self.precision_attempts.get(key)
-                if previous and previous[0]==signature:continue
+                if previous and previous[0]==signature and (plan.get('mode')!='Desk 5m' or now-previous[1]<15):continue
                 if previous and now-previous[1]<2:continue
                 self.precision_attempts[key]=(signature,now)
                 self.observe_group(sid,symbol,q,a,plan['session_end'])
@@ -361,6 +365,10 @@ CREATE TABLE IF NOT EXISTS sim_observations(session INTEGER,symbol TEXT,stamp RE
             result['metrics']={'closed_trades':len(closed),'target_exits':sum(o['reason']=='Profit target reached' for o in result['orders'] if o['side']=='SELL'),'stop_exits':sum(o['reason']=='Protective stop reached' for o in result['orders'] if o['side']=='SELL'),'benchmark':benchmark,'equity':equity,'pnl':equity-s['capital'],'realized':sum(closed),'drawdown':dd,'win_rate':100*sum(x>0 for x in closed)/len(closed) if closed else None,'profit_factor':sum(x for x in closed if x>0)/loss if loss else None,'counts':counts,'accuracy':100*counts['Correct']/decisive if decisive else None}
             from collections import Counter
             rejected=Counter(r[0] for r in c.execute("SELECT reason FROM sim_decisions WHERE session=? AND action='WAIT'",(sid,)))
+            groups=Counter()
+            for reason,count in rejected.items():
+                groups[skip_group(reason)]+=count
+            result['skips']=[dict(label=k,count=v) for k,v in groups.most_common()]
             result['rejection_stats']=[{'reason':k,'count':v} for k,v in rejected.most_common(12)]
             stats={}; pending={}
             for o in reversed(result['orders']):
@@ -405,3 +413,17 @@ CREATE TABLE IF NOT EXISTS sim_observations(session INTEGER,symbol TEXT,stamp RE
                 curve=result['curve']; n=len(curve)
                 if n>400:result['curve']=[curve[round(i*(n-1)/399)] for i in range(400)]
             return result
+
+
+def skip_group(reason):
+    text=(reason or '').lower()
+    for group,words in (
+        ('Data unavailable', ('stale','missing','provider','blocked: offline','timestamp','volume ·','history','incomplete','quota','api key','daily budget','minute budget','no completed','unavailable','expired','coverage','insufficient usd','data blocked','fresh observed')),
+        ('Costs & limits', ('cash','slippage','risk budget','after costs','daily loss','already entered')),
+        ('Volume', ('volume',)),
+        ('Entry zone', ('zone','reach','watch','price near')),
+        ('Risk / reward', ('reward','stop geometry','target')),
+        ('Confirmation', ('close','setup','confirmed','candle','trend','recovery','momentum','vwap'))):
+        if any(word in text for word in words):
+            return group
+    return 'Other'
